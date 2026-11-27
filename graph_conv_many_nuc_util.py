@@ -156,6 +156,47 @@ def make_datasets(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=F
     return datasets['train'], datasets['test']
 
 
+def make_datasets_3way(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=False):
+    """
+    Backward-compatible 3-way dataset loader.
+    If `val_df` exists in the .pickle, returns (ds_train, ds_val, ds_test, True).
+    Otherwise (legacy 2-way .pickle), returns (ds_train, ds_test, ds_test, False).
+    """
+    d = pickle.load(open(exp_config['filename'], 'rb'))
+    train_df = d['train_df']
+    has_val = ('val_df' in d) and (len(d['val_df']) > 0)
+    val_df = d['val_df'] if has_val else d['test_df']
+    test_df = d['test_df']
+
+    if min_atoms > 0:
+        train_df = train_df[train_df.value.map(lambda x: len(x[0]) >= min_atoms)]
+        val_df = val_df[val_df.value.map(lambda x: len(x[0]) >= min_atoms)]
+        test_df = test_df[test_df.value.map(lambda x: len(x[0]) >= min_atoms)]
+
+    if train_sample > 0:
+        print("WARNING, subsampling training data to ", train_sample)
+        train_df = train_df.sample(train_sample, random_state=0)
+
+    tgt_nucs = d['tgt_nucs']
+    MAX_N = d['MAX_N']
+
+    def _build(df):
+        return netdataio.MoleculeDatasetMulti(
+            df.rdmol.tolist(), df.value.tolist(), MAX_N, len(tgt_nucs),
+            hparams['feat_vect_args'], hparams['feat_mat_args'], hparams['adj_args'],
+            return_idx=return_idx,
+        )
+
+    ds_train = _build(train_df)
+    if has_val:
+        ds_val = _build(val_df)
+        ds_test = _build(test_df)
+    else:
+        ds_test = _build(test_df)
+        ds_val = ds_test
+    return ds_train, ds_val, ds_test, has_val
+
+
 def create_checkpoint_func(every_n, filename_str):
     def checkpoint(epoch_i, net, optimizer):
         if epoch_i % every_n > 0:

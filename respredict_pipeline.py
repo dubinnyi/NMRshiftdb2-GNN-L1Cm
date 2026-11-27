@@ -341,10 +341,9 @@ def train(infile, outfile, seed):
         dataset_hparams = graph_conv_many_nuc_util.DEFAULT_DATA_HPARAMS
         return_idx = False
 
-    ds_train, ds_test = graph_conv_many_nuc_util.make_datasets({'filename' : infile}, 
-                                                               dataset_hparams, 
-                                                               min_atoms=MIN_ATOMS,
-                                                               return_idx=return_idx)
+    ds_train, ds_val, ds_test, has_val = graph_conv_many_nuc_util.make_datasets_3way(
+        {'filename': infile}, dataset_hparams, min_atoms=MIN_ATOMS, return_idx=return_idx
+    )
 
     sample0 = ds_test[0]
     adj_channels = sample0[0].shape[0]
@@ -356,19 +355,26 @@ def train(infile, outfile, seed):
         print(_("!!! SMOKE TEST MODE ENABLED (2 batches, 2 epochs) !!!"))
         print("!"*50 + "\n")
         smoke_n = min(2 * BATCH_SIZE, len(ds_train))
+        smoke_val_n = min(2 * BATCH_SIZE, len(ds_val))
         smoke_test_n = min(2 * BATCH_SIZE, len(ds_test))
         ds_train = torch.utils.data.Subset(ds_train, range(smoke_n))
+        ds_val = torch.utils.data.Subset(ds_val, range(smoke_val_n))
         ds_test = torch.utils.data.Subset(ds_test, range(smoke_test_n))
                                                                
-    print(_("Dataset size (>= {min_atoms} target {spect_set} nuclei): Train={n_train}, Test={n_test}",
-            min_atoms=MIN_ATOMS, spect_set=SPECT_SET, n_train=len(ds_train), n_test=len(ds_test)))
+    if has_val:
+        print(f"Dataset size (>= {MIN_ATOMS} target {SPECT_SET} nuclei): "
+              f"Train={len(ds_train)}, Val={len(ds_val)}, Test={len(ds_test)}")
+    else:
+        print(_("Dataset size (>= {min_atoms} target {spect_set} nuclei): Train={n_train}, Test={n_test}",
+                min_atoms=MIN_ATOMS, spect_set=SPECT_SET, n_train=len(ds_train), n_test=len(ds_test)))
     
     dl_train = DataLoader(ds_train, batch_size=BATCH_SIZE, shuffle=True, pin_memory=True, num_workers=4, persistent_workers=True)
-    dl_test = DataLoader(ds_test, batch_size=BATCH_SIZE, shuffle=True, pin_memory=True, num_workers=4, persistent_workers=True)
+    dl_val = DataLoader(ds_val, batch_size=BATCH_SIZE, shuffle=True, pin_memory=True, num_workers=4, persistent_workers=True)
 
-    # Unshuffled DataLoaders for fast CSV export and distribution plotting every 10 epochs
+    # Unshuffled DataLoaders for fast CSV export and distribution plotting
     dl_train_eval = DataLoader(ds_train, batch_size=64, shuffle=False, pin_memory=True, num_workers=4, persistent_workers=True)
-    dl_test_eval = DataLoader(ds_test, batch_size=64, shuffle=False, pin_memory=True, num_workers=4, persistent_workers=True)
+    dl_val_eval = DataLoader(ds_val, batch_size=64, shuffle=False, pin_memory=True, num_workers=4, persistent_workers=True)
+    dl_test_eval = DataLoader(ds_test, batch_size=64, shuffle=False, pin_memory=True, num_workers=4, persistent_workers=True) if has_val else dl_val_eval
 
     min_std_ppm = float(STD_REGULARIZE)
     default_init_std_13c = 2.5 if ARCH == 'v2' else 5.0
@@ -557,7 +563,7 @@ def train(infile, outfile, seed):
             return plot_z_score.save_csv_and_plot_epoch(
                 net=net,
                 dl_train_eval=dl_train_eval,
-                dl_test_eval=dl_test_eval,
+                dl_test_eval=dl_val_eval,
                 tgt_nucs=tgt_nucs,
                 checkpoint_prefix=_prefix,
                 epoch_i=epoch_i,
@@ -590,7 +596,7 @@ def train(infile, outfile, seed):
         pickle.dump(metadata, open(os.path.join(CHECKPOINT_DIR, STAGE_MODEL_NAME + ".meta"), 'wb'))
 
         graph_conv_many_nuc_util.generic_runner(net, optimizer, scheduler, criterion, 
-                                                dl_train, dl_test, 
+                                                dl_train, dl_val, 
                                                 MAX_EPOCHS=stage_max_epochs, 
                                                 USE_CUDA=USE_CUDA, writer=writer, 
                                                 validate_func= validate_func, 

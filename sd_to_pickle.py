@@ -3,6 +3,7 @@ import hashlib
 import os
 import pickle
 import sys
+import urllib.request
 from collections import Counter
 
 import numpy as np
@@ -17,7 +18,17 @@ from i18n import _
 RDLogger.DisableLog('rdApp.*')
 
 # === DEFAULT CONFIGURATION ===
-DEFAULT_SDF_FILE = "nmrshiftdb2/nmrshiftdb2withsignals_3d.sd"
+DEFAULT_SDF_3D = "nmrshiftdb2/nmrshiftdb2withsignals_3d.sd"
+DEFAULT_SDF_2D = "nmrshiftdb2/nmrshiftdb2withsignals.sd"
+SDF_URLS = {
+    DEFAULT_SDF_3D: "https://sourceforge.net/projects/nmrshiftdb2/files/data/nmrshiftdb2withsignals_3d.sd/download",
+    DEFAULT_SDF_2D: "https://sourceforge.net/projects/nmrshiftdb2/files/data/nmrshiftdb2withsignals.sd/download",
+}
+SDF_MIN_BYTES = {
+    DEFAULT_SDF_3D: 75_000_000,   # ~89.6 MB full 3D SDF
+    DEFAULT_SDF_2D: 140_000_000,  # ~151.2 MB full 2D SDF
+}
+
 DEFAULT_OUTPUT_DIR = "graph_conv_many_nuc_pipeline.datasets"
 DEFAULT_OLD_13C = os.path.join(
     DEFAULT_OUTPUT_DIR,
@@ -29,6 +40,7 @@ DEFAULT_OLD_1H = os.path.join(
 )
 DEFAULT_MAX_N = 64  # Maximum atom count INCLUDING explicit hydrogens
 DEFAULT_TRAIN_SPLIT = 0.8
+DEFAULT_VAL_SPLIT = 0.1
 DEFAULT_CV_I = 3
 DEFAULT_SEED = 42
 
@@ -43,6 +55,56 @@ CH3_DIFF_TOL = 1e-4  # Tolerance (ppm) to treat two CH3 proton shifts as identic
 FILENAME_TEMPLATE = (
     "graph_conv_many_nuc_pipeline.data.{nuc}.nmrshiftdb_hconfspcl_nmrshiftdb.aromatic.{max_n}.{cv}.mol_dict.pickle"
 )
+
+
+def ensure_sdf_downloaded(filepath, url=None, min_bytes=None):
+    """
+    Ensure `filepath` exists locally and is complete. If missing or truncated,
+    download it automatically from SourceForge (preferring wget/curl for reliable
+    mirror resume, with urllib fallback) and verify Content-Length / min_bytes.
+    """
+    if min_bytes is None:
+        min_bytes = SDF_MIN_BYTES.get(filepath, 1_000_000)
+
+    if os.path.exists(filepath) and os.path.getsize(filepath) >= min_bytes:
+        return filepath
+
+    if url is None:
+        url = SDF_URLS.get(filepath)
+    if not url:
+        raise FileNotFoundError(f"SDF file not found and no download URL configured: {filepath}")
+
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    tmp_path = filepath + ".part"
+    print(f"Downloading {filepath} from {url} ...")
+
+    import shutil, subprocess
+    if shutil.which("wget"):
+        subprocess.run(["wget", "-c", "--tries=5", "-O", tmp_path, url], check=True)
+    elif shutil.which("curl"):
+        subprocess.run(["curl", "-L", "--retry", "5", "-o", tmp_path, url], check=True)
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "Wget/1.21.4", "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            total = resp.headers.get("Content-Length")
+            total_bytes = int(total) if total and total.isdigit() else None
+            with open(tmp_path, "wb") as out_f, tqdm(
+                total=total_bytes, unit="B", unit_scale=True, desc=os.path.basename(filepath)
+            ) as pbar:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    pbar.update(len(chunk))
+            if total_bytes is not None and os.path.getsize(tmp_path) != total_bytes:
+                raise RuntimeError(f"Incomplete download: got {os.path.getsize(tmp_path)} of {total_bytes} bytes")
+
+    if os.path.getsize(tmp_path) < min_bytes:
+        raise RuntimeError(f"Downloaded file looks truncated ({os.path.getsize(tmp_path)} < {min_bytes} bytes): {tmp_path}")
+    os.replace(tmp_path, filepath)
+    print(f"-> Downloaded: {filepath} ({os.path.getsize(filepath) / (1024 ** 2):.1f} MB)")
+    return filepath
 
 
 def load_pickle_compat(filepath):
@@ -108,9 +170,9 @@ def parse_spectrum_string(spec_str):
 def get_canonical_smiles(mol):
     """
     Canonical non-isomeric connectivity SMILES (after removing explicit Hs).
-    Grouping train/test by connectivity SMILES guarantees that multiple instances
+    Grouping train/val/test by connectivity SMILES guarantees that multiple instances
     of the same molecule (even if one source has 3D/stereo tags and another does not)
-    NEVER appear in both train and test.
+    NEVER appear in more than one split.
     """
     mol_no_h = Chem.RemoveHs(mol)
     return Chem.MolToSmiles(mol_no_h, isomericSmiles=False, canonical=True)
@@ -252,7 +314,6 @@ def clean_1h_shifts(mol_h, raw_shifts, stats):
         heavy_idx = atom.GetIdx()
         collected = []
 
-        # Collect signals pointing directly to explicit H indices
         for h_idx in h_idxs:
             if h_idx in raw_shifts:
                 for v in raw_shifts[h_idx]:
@@ -262,7 +323,6 @@ def clean_1h_shifts(mol_h, raw_shifts, stats):
                     else:
                         stats['1h_oob_peaks_dropped'] += 1
 
-        # Collect signals pointing to the parent heavy atom
         if heavy_idx in raw_shifts:
             for v in raw_shifts[heavy_idx]:
                 fv = float(v)
@@ -279,7 +339,6 @@ def clean_1h_shifts(mol_h, raw_shifts, stats):
         spread = max(collected) - min(collected)
 
         if is_carbon and n_h == 3:
-            # User rule: drop CH3 protons if >1 proton/signal is listed and they differ
             if len(collected) > 1 and spread > CH3_DIFF_TOL:
                 stats['ch3_groups_dropped_conflicting'] += 1
                 stats['ch3_protons_dropped_conflicting'] += 3
@@ -315,7 +374,6 @@ def clean_1h_shifts(mol_h, raw_shifts, stats):
                 continue
 
         else:
-            # Multi-H heteroatom (e.g., NH2, NH3+, PH2)
             if spread <= CH3_DIFF_TOL:
                 val = float(np.mean(collected))
                 for h_idx in h_idxs:
@@ -337,23 +395,27 @@ def shift_signature(canon_smi, shift_dict):
     return (canon_smi, vals)
 
 
-def assign_split_by_smiles(canon_smi, train_split=0.8, seed=42):
+def assign_split_by_smiles(canon_smi, train_split=0.8, val_split=0.1, seed=42):
     """
-    Deterministic group split by canonical SMILES.
+    Deterministic 3-way (or 2-way if val_split == 0) group split by canonical SMILES.
     Guarantees that ALL instances of a canonical SMILES (across both 13C and 1H,
-    and across both SDF and original pickle sources) go strictly to either train or test.
+    and across 3D SDF, 2D SDF, and original pickle sources) go strictly to one split.
     """
     h = hashlib.md5(f"{seed}:{canon_smi}".encode('utf-8')).digest()
     frac = int.from_bytes(h[:8], 'big') / float(1 << 64)
-    return 'train' if frac < train_split else 'test'
+    if frac < train_split:
+        return 'train'
+    if val_split > 0.0 and frac < (train_split + val_split):
+        return 'val'
+    return 'test'
 
 
-def process_sdf(sdf_file, max_n, all_spectra, seed, stats,
+def process_sdf(sdf_file, source_tag, max_n, all_spectra, seed, stats,
                 records_13c, records_1h, seen_sig_13c, seen_sig_1h):
     print(_("Streaming {path}...", path=sdf_file))
     supplier = Chem.ForwardSDMolSupplier(sdf_file, removeHs=False)
 
-    for mol in tqdm(supplier, desc=_("Processing SDF")):
+    for mol in tqdm(supplier, desc=f"Processing {os.path.basename(sdf_file)}"):
         stats['sdf_total_records'] += 1
         if mol is None:
             stats['sdf_rdkit_none'] += 1
@@ -370,7 +432,6 @@ def process_sdf(sdf_file, max_n, all_spectra, seed, stats,
                 c_keys = c_keys[:1]
                 h_keys = h_keys[:1]
 
-            # Quick pre-filter before 3D check to save time
             if len(Chem.GetMolFrags(mol)) != 1:
                 stats['filter_multi_frag'] += 1
                 continue
@@ -385,49 +446,79 @@ def process_sdf(sdf_file, max_n, all_spectra, seed, stats,
                 stats['filter_too_large'] += 1
                 continue
 
-            mol_h = ensure_valid_3d(mol, stats, seed=seed)
-            if mol_h is None:
-                continue
-            if not passes_molecule_filters(mol_h, max_n, stats):
+            # Pre-check signatures BEFORE expensive ETKDG 3D generation
+            canon_smi = get_canonical_smiles(mol)
+            mol_h_topo = Chem.AddHs(mol, addCoords=False)
+            if mol_h_topo.GetNumAtoms() > max_n:
+                stats['filter_too_large'] += 1
                 continue
 
-            canon_smi = get_canonical_smiles(mol_h)
-
+            pending_13c = []
             for ck in c_keys:
                 raw_13c = parse_spectrum_string(props[ck])
-                final_13c = clean_13c_shifts(mol_h, raw_13c, stats)
+                tmp_stats = Counter()
+                final_13c = clean_13c_shifts(mol_h_topo, raw_13c, tmp_stats)
                 if not final_13c:
                     continue
                 sig = shift_signature(canon_smi, final_13c)
                 if sig in seen_sig_13c:
                     stats['13c_exact_dups_skipped'] += 1
                     continue
-                seen_sig_13c.add(sig)
-                records_13c.append({
-                    'rdmol': mol_h,
-                    'value': [final_13c],
-                    'canon_smi': canon_smi,
-                    'source': 'sdf',
-                })
-                stats['13c_from_sdf'] += 1
+                pending_13c.append((ck, sig))
 
+            pending_1h = []
             for hk in h_keys:
                 raw_1h = parse_spectrum_string(props[hk])
-                final_1h = clean_1h_shifts(mol_h, raw_1h, stats)
+                tmp_stats = Counter()
+                final_1h = clean_1h_shifts(mol_h_topo, raw_1h, tmp_stats)
                 if not final_1h:
                     continue
                 sig = shift_signature(canon_smi, final_1h)
                 if sig in seen_sig_1h:
                     stats['1h_exact_dups_skipped'] += 1
                     continue
+                pending_1h.append((hk, sig))
+
+            if not pending_13c and not pending_1h:
+                continue
+
+            mol_h = ensure_valid_3d(mol, stats, seed=seed)
+            if mol_h is None:
+                continue
+            if not passes_molecule_filters(mol_h, max_n, stats):
+                continue
+
+            for ck, sig in pending_13c:
+                if sig in seen_sig_13c:
+                    stats['13c_exact_dups_skipped'] += 1
+                    continue
+                final_13c = clean_13c_shifts(mol_h, parse_spectrum_string(props[ck]), stats)
+                if not final_13c:
+                    continue
+                seen_sig_13c.add(sig)
+                records_13c.append({
+                    'rdmol': mol_h,
+                    'value': [final_13c],
+                    'canon_smi': canon_smi,
+                    'source': source_tag,
+                })
+                stats[f'13c_from_{source_tag}'] += 1
+
+            for hk, sig in pending_1h:
+                if sig in seen_sig_1h:
+                    stats['1h_exact_dups_skipped'] += 1
+                    continue
+                final_1h = clean_1h_shifts(mol_h, parse_spectrum_string(props[hk]), stats)
+                if not final_1h:
+                    continue
                 seen_sig_1h.add(sig)
                 records_1h.append({
                     'rdmol': mol_h,
                     'value': [final_1h],
                     'canon_smi': canon_smi,
-                    'source': 'sdf',
+                    'source': source_tag,
                 })
-                stats['1h_from_sdf'] += 1
+                stats[f'1h_from_{source_tag}'] += 1
 
         except Exception:
             stats['sdf_exceptions'] += 1
@@ -441,34 +532,39 @@ def merge_existing_pickle(pickle_path, nucleus, max_n, seed, stats, records, see
 
     print(f"Merging existing {nucleus} pickle: {pickle_path}")
     d = load_pickle_compat(pickle_path)
-    df_all = pd.concat([d['train_df'], d['test_df']], ignore_index=True)
+    dfs = [d['train_df']]
+    if 'val_df' in d and len(d['val_df']) > 0:
+        dfs.append(d['val_df'])
+    dfs.append(d['test_df'])
+    df_all = pd.concat(dfs, ignore_index=True)
 
     for _, row in tqdm(df_all.iterrows(), total=len(df_all), desc=f"Merging old {nucleus}"):
         mol = row['rdmol']
         if mol is None:
             continue
         try:
+            canon_smi = get_canonical_smiles(mol)
+            raw_dict = row['value'][0]
+            raw_shifts = {int(k): [float(v)] for k, v in raw_dict.items()}
+            tmp_stats = Counter()
+            prelim = clean_13c_shifts(mol, raw_shifts, tmp_stats) if nucleus == '13C' else clean_1h_shifts(mol, raw_shifts, tmp_stats)
+            if not prelim:
+                continue
+            sig = shift_signature(canon_smi, prelim)
+            if sig in seen_sigs:
+                stats[f'{nucleus.lower()}_exact_dups_skipped'] += 1
+                continue
+
             mol_h = ensure_valid_3d(mol, stats, seed=seed)
             if mol_h is None:
                 continue
             if not passes_molecule_filters(mol_h, max_n, stats):
                 continue
 
-            raw_dict = row['value'][0]
-            raw_shifts = {int(k): [float(v)] for k, v in raw_dict.items()}
-            if nucleus == '13C':
-                final_shifts = clean_13c_shifts(mol_h, raw_shifts, stats)
-            else:
-                final_shifts = clean_1h_shifts(mol_h, raw_shifts, stats)
-
+            final_shifts = clean_13c_shifts(mol_h, raw_shifts, stats) if nucleus == '13C' else clean_1h_shifts(mol_h, raw_shifts, stats)
             if not final_shifts:
                 continue
 
-            canon_smi = get_canonical_smiles(mol_h)
-            sig = shift_signature(canon_smi, final_shifts)
-            if sig in seen_sigs:
-                stats[f'{nucleus.lower()}_exact_dups_skipped'] += 1
-                continue
             seen_sigs.add(sig)
             records.append({
                 'rdmol': mol_h,
@@ -482,39 +578,41 @@ def merge_existing_pickle(pickle_path, nucleus, max_n, seed, stats, records, see
             continue
 
 
-def split_and_save(records, nucleus, max_n, cv_i, output_dir, train_split, seed, stats_only=False):
+def split_and_save(records, nucleus, max_n, cv_i, output_dir, train_split, val_split, seed, stats_only=False):
     if not records:
         print(_("No data found for nucleus {nucleus}!", nucleus=nucleus))
-        return set(), set(), set()
+        return set(), set(), set(), set()
 
-    train_rows = []
-    test_rows = []
-    train_smis = set()
-    test_smis = set()
+    train_rows, val_rows, test_rows = [], [], []
+    train_smis, val_smis, test_smis = set(), set(), set()
 
     for rec in records:
         smi = rec['canon_smi']
         row = {'rdmol': rec['rdmol'], 'value': rec['value']}
-        if assign_split_by_smiles(smi, train_split=train_split, seed=seed) == 'train':
+        sp = assign_split_by_smiles(smi, train_split=train_split, val_split=val_split, seed=seed)
+        if sp == 'train':
             train_rows.append(row)
             train_smis.add(smi)
+        elif sp == 'val':
+            val_rows.append(row)
+            val_smis.add(smi)
         else:
             test_rows.append(row)
             test_smis.add(smi)
 
-    # Strict zero-leakage assertion
-    leak = train_smis & test_smis
-    assert len(leak) == 0, f"FATAL: {len(leak)} canonical SMILES leaked between train and test for {nucleus}!"
+    assert len(train_smis & val_smis) == 0, f"FATAL: train/val SMILES leak for {nucleus}"
+    assert len(train_smis & test_smis) == 0, f"FATAL: train/test SMILES leak for {nucleus}"
+    assert len(val_smis & test_smis) == 0, f"FATAL: val/test SMILES leak for {nucleus}"
 
-    # Reproducible row shuffle within train and within test independently
     rng = np.random.RandomState(seed)
     rng.shuffle(train_rows)
+    rng.shuffle(val_rows)
     rng.shuffle(test_rows)
 
     print(
-        f"[{nucleus}] Instances: Train={len(train_rows)}, Test={len(test_rows)}, Total={len(records)} | "
-        f"Unique canonical SMILES: Train={len(train_smis)}, Test={len(test_smis)}, "
-        f"Total={len(train_smis | test_smis)} (Train/Test overlap=0)"
+        f"[{nucleus}] Instances: Train={len(train_rows)}, Val={len(val_rows)}, Test={len(test_rows)}, Total={len(records)} | "
+        f"Unique SMILES: Train={len(train_smis)}, Val={len(val_smis)}, Test={len(test_smis)}, "
+        f"Total={len(train_smis | val_smis | test_smis)} (leakage=0)"
     )
 
     if not stats_only:
@@ -524,44 +622,54 @@ def split_and_save(records, nucleus, max_n, cv_i, output_dir, train_split, seed,
             'tgt_nucs': [nucleus],
             'MAX_N': max_n,
         }
+        if val_split > 0.0:
+            output_dict['val_df'] = pd.DataFrame(val_rows)
+
         os.makedirs(output_dir, exist_ok=True)
         filename = FILENAME_TEMPLATE.format(nuc=nucleus, max_n=max_n, cv=cv_i)
         filepath = os.path.join(output_dir, filename)
         print(_("Saving {nucleus}... Train: {n_train}, Test: {n_test}",
-                nucleus=nucleus, n_train=len(train_rows), n_test=len(test_rows)))
+                nucleus=nucleus, n_train=len(train_rows), n_test=len(test_rows))
+              + (f", Val: {len(val_rows)}" if val_split > 0.0 else ""))
         with open(filepath, 'wb') as f:
             pickle.dump(output_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
         print(_("-> File created: {path}", path=filepath))
 
-    return train_smis | test_smis, train_smis, test_smis
+    return train_smis | val_smis | test_smis, train_smis, val_smis, test_smis
 
 
-def print_final_summary(stats, smis_13c, tr_13c, te_13c, smis_1h, tr_1h, te_1h, n_inst_13c, n_inst_1h):
+def print_final_summary(stats, smis_13c, tr_13c, va_13c, te_13c,
+                        smis_1h, tr_1h, va_1h, te_1h, n_inst_13c, n_inst_1h):
     all_unique = smis_13c | smis_1h
     both_unique = smis_13c & smis_1h
     only_13c = smis_13c - smis_1h
     only_1h = smis_1h - smis_13c
     both_train = tr_13c & tr_1h
+    both_val = va_13c & va_1h
     both_test = te_13c & te_1h
-    cross_leak = (tr_13c & te_1h) | (te_13c & tr_1h)
+    cross_leak = (
+        (tr_13c & (va_1h | te_1h))
+        | (va_13c & (tr_1h | te_1h))
+        | (te_13c & (tr_1h | va_1h))
+    )
 
-    print("\n" + "=" * 72)
+    print("\n" + "=" * 76)
     print("FINAL COMBINED DATABASE STATISTICS")
-    print("=" * 72)
+    print("=" * 76)
     print(f"SDF records scanned:              {stats['sdf_total_records']} (RDKit None: {stats['sdf_rdkit_none']})")
     print(f"3D geometry:                      valid as-is={stats['geom_valid_as_is']}, "
           f"repaired ETKDGv3={stats['geom_repaired_etkdg']}, dropped_bad_3d={stats['geom_dropped_bad_3d']}")
     print(f"Molecule filters dropped:         >MAX_N={stats['filter_too_large']}, "
           f"multi_frag={stats['filter_multi_frag']}, elem={stats['filter_disallowed_elem']}, "
           f"radical={stats['filter_radical']}")
-    print("-" * 72)
-    print(f"13C instances:                    total={n_inst_13c} "
-          f"(from SDF={stats['13c_from_sdf']}, added from old pickle={stats['13c_from_old_pickle']}, "
-          f"exact dups skipped={stats['13c_exact_dups_skipped']})")
-    print(f"1H  instances:                    total={n_inst_1h} "
-          f"(from SDF={stats['1h_from_sdf']}, added from old pickle={stats['1h_from_old_pickle']}, "
-          f"exact dups skipped={stats['1h_exact_dups_skipped']})")
-    print("-" * 72)
+    print("-" * 76)
+    print(f"13C instances: total={n_inst_13c} "
+          f"(3D_SDF={stats['13c_from_sdf3d']}, 2D_SDF={stats['13c_from_sdf2d']}, "
+          f"old_pickle={stats['13c_from_old_pickle']}, dups_skipped={stats['13c_exact_dups_skipped']})")
+    print(f"1H  instances: total={n_inst_1h} "
+          f"(3D_SDF={stats['1h_from_sdf3d']}, 2D_SDF={stats['1h_from_sdf2d']}, "
+          f"old_pickle={stats['1h_from_old_pickle']}, dups_skipped={stats['1h_exact_dups_skipped']})")
+    print("-" * 76)
     print("1H CH3 / CH2 HYGIENE:")
     print(f"  CH3 groups kept (consistent):   {stats['ch3_groups_kept']}")
     print(f"  CH3 groups DROPPED (differing): {stats['ch3_groups_dropped_conflicting']} "
@@ -572,25 +680,30 @@ def print_final_summary(stats, smis_13c, tr_13c, te_13c, smis_1h, tr_1h, te_1h, 
     print(f"  CH2 groups dropped (>2 diff):   {stats['ch2_groups_dropped_conflicting']}")
     print(f"  Single-H / hetero conflicting:  {stats['single_h_dropped_conflicting']} / {stats['hetero_multi_h_dropped_conflicting']}")
     print(f"  Out-of-range peaks dropped:     13C={stats['13c_oob_peaks_dropped']}, 1H={stats['1h_oob_peaks_dropped']}")
-    print("-" * 72)
+    print("-" * 76)
     print("UNIQUE MOLECULES (BY CANONICAL SMILES):")
     print(f"  Total unique molecules (13C U 1H):     {len(all_unique)}")
-    print(f"  Unique molecules with 13C:             {len(smis_13c)} (train={len(tr_13c)}, test={len(te_13c)})")
-    print(f"  Unique molecules with 1H:              {len(smis_1h)} (train={len(tr_1h)}, test={len(te_1h)})")
+    print(f"  Unique molecules with 13C:             {len(smis_13c)} (train={len(tr_13c)}, val={len(va_13c)}, test={len(te_13c)})")
+    print(f"  Unique molecules with 1H:              {len(smis_1h)} (train={len(tr_1h)}, val={len(va_1h)}, test={len(te_1h)})")
     print(f"  Unique molecules with 13C ONLY:        {len(only_13c)}")
     print(f"  Unique molecules with 1H  ONLY:        {len(only_1h)}")
-    print(f"  Unique molecules with BOTH 1H AND 13C: {len(both_unique)} (train={len(both_train)}, test={len(both_test)})")
-    print(f"  Train/Test SMILES leakage (13C/1H/cross): "
-          f"{len(tr_13c & te_13c)} / {len(tr_1h & te_1h)} / {len(cross_leak)}")
-    print("=" * 72)
+    print(f"  Unique molecules with BOTH 1H AND 13C: {len(both_unique)} (train={len(both_train)}, val={len(both_val)}, test={len(both_test)})")
+    print(f"  Cross-split / cross-nucleus leakage:   {len(cross_leak)}")
+    print("=" * 76)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Build clean 3D NMRShiftDB2 train/test .pickle datasets (merging SDF + original project pickles)"
+        description="Download (if missing) 3D & 2D NMRShiftDB2 SDFs, merge with original pickles, and build 3-way train/val/test .pickle datasets"
     )
-    parser.add_argument("--sdf", type=str, default=DEFAULT_SDF_FILE,
-                        help=f"Input NMRShiftDB2 SDF file (default: {DEFAULT_SDF_FILE})")
+    parser.add_argument("--sdf_3d", type=str, default=DEFAULT_SDF_3D,
+                        help=f"3D NMRShiftDB2 SDF file (default: {DEFAULT_SDF_3D}, auto-downloaded if missing)")
+    parser.add_argument("--sdf_2d", type=str, default=DEFAULT_SDF_2D,
+                        help=f"2D NMRShiftDB2 SDF file (default: {DEFAULT_SDF_2D}, auto-downloaded if missing)")
+    parser.add_argument("--no_download", action="store_true",
+                        help="Do not auto-download missing SDF files")
+    parser.add_argument("--skip_3d_sdf", action="store_true", help="Skip 3D SDF file")
+    parser.add_argument("--skip_2d_sdf", action="store_true", help="Skip 2D SDF file")
     parser.add_argument("--old_13c", type=str, default=DEFAULT_OLD_13C,
                         help="Original project 13C .pickle to merge")
     parser.add_argument("--old_1h", type=str, default=DEFAULT_OLD_1H,
@@ -607,6 +720,8 @@ def main():
                         help=f"Maximum atoms including explicit Hs (default: {DEFAULT_MAX_N})")
     parser.add_argument("--train_split", type=float, default=DEFAULT_TRAIN_SPLIT,
                         help=f"Fraction of unique canonical SMILES in train split (default: {DEFAULT_TRAIN_SPLIT})")
+    parser.add_argument("--val_split", type=float, default=DEFAULT_VAL_SPLIT,
+                        help=f"Fraction of unique canonical SMILES in val split (default: {DEFAULT_VAL_SPLIT}; set 0 for 2-way split)")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help=f"Random seed for deterministic SMILES split & ETKDG repair (default: {DEFAULT_SEED})")
     parser.add_argument("--stats_only", action="store_true",
@@ -615,40 +730,51 @@ def main():
                         help="Allow writing .pickle under pandas>=2 / numpy>=2 (not recommended for pandas 1.x servers)")
     args = parser.parse_args()
 
+    if not (0.0 < args.train_split < 1.0) or args.val_split < 0.0 or (args.train_split + args.val_split >= 1.0):
+        raise ValueError(f"Invalid splits: train_split={args.train_split}, val_split={args.val_split} (must leave >0 for test)")
+
     if not args.stats_only:
         check_pickle_write_env(allow_pandas2=args.allow_pandas2)
 
     stats = Counter()
-    records_13c = []
-    records_1h = []
-    seen_sig_13c = set()
-    seen_sig_1h = set()
+    records_13c, records_1h = [], []
+    seen_sig_13c, seen_sig_1h = set(), set()
 
-    if args.sdf and os.path.exists(args.sdf):
-        process_sdf(
-            args.sdf, args.max_n, not args.first_spectrum_only, args.seed, stats,
-            records_13c, records_1h, seen_sig_13c, seen_sig_1h,
-        )
-    else:
-        raise FileNotFoundError(f"SDF file not found: {args.sdf}")
+    if not args.skip_3d_sdf:
+        if not args.no_download:
+            ensure_sdf_downloaded(args.sdf_3d)
+        if os.path.exists(args.sdf_3d):
+            process_sdf(
+                args.sdf_3d, 'sdf3d', args.max_n, not args.first_spectrum_only, args.seed, stats,
+                records_13c, records_1h, seen_sig_13c, seen_sig_1h,
+            )
+
+    if not args.skip_2d_sdf:
+        if not args.no_download:
+            ensure_sdf_downloaded(args.sdf_2d)
+        if os.path.exists(args.sdf_2d):
+            process_sdf(
+                args.sdf_2d, 'sdf2d', args.max_n, not args.first_spectrum_only, args.seed, stats,
+                records_13c, records_1h, seen_sig_13c, seen_sig_1h,
+            )
 
     if not args.no_merge_old:
         merge_existing_pickle(args.old_13c, '13C', args.max_n, args.seed, stats, records_13c, seen_sig_13c)
         merge_existing_pickle(args.old_1h, '1H', args.max_n, args.seed, stats, records_1h, seen_sig_1h)
 
     print(_("\n--- BUILD SUMMARY ---"))
-    smis_13c, tr_13c, te_13c = split_and_save(
+    smis_13c, tr_13c, va_13c, te_13c = split_and_save(
         records_13c, '13C', args.max_n, args.cv_i, args.output_dir,
-        args.train_split, args.seed, stats_only=args.stats_only,
+        args.train_split, args.val_split, args.seed, stats_only=args.stats_only,
     )
-    smis_1h, tr_1h, te_1h = split_and_save(
+    smis_1h, tr_1h, va_1h, te_1h = split_and_save(
         records_1h, '1H', args.max_n, args.cv_i, args.output_dir,
-        args.train_split, args.seed, stats_only=args.stats_only,
+        args.train_split, args.val_split, args.seed, stats_only=args.stats_only,
     )
 
     print_final_summary(
-        stats, smis_13c, tr_13c, te_13c, smis_1h, tr_1h, te_1h,
-        len(records_13c), len(records_1h),
+        stats, smis_13c, tr_13c, va_13c, te_13c,
+        smis_1h, tr_1h, va_1h, te_1h, len(records_13c), len(records_1h),
     )
 
 
