@@ -83,8 +83,10 @@ parser.add_argument("--lambda_penalty", type=float, default=None,
                     help=_("Explicit LAMBDA_PENALTY weight (if omitted, selected automatically by norm and nucleus)"))
 parser.add_argument("--lr", type=float, default=None,
                     help=_("Explicit learning rate. Default: v2=5e-4, legacy warmup=1e-4, molcalib=3e-5"))
-parser.add_argument("--max_d_nu", type=float, default=0.42,
-                    help=_("Allowed per-stage increase in Student-t df divergence (df_train - df_test). Default: 0.42 (two-stage cap <= 0.84)"))
+parser.add_argument("--max_rel_d_nu", type=float, default=None,
+                    help=_("Allowed relative Student-t df divergence (df_train - df_test) / df_test. Default: 0.18 for warmup, 0.25 for molcalib"))
+parser.add_argument("--max_d_nu", type=float, default=None,
+                    help=_("Legacy absolute Student-t df divergence override (df_train - df_test). Disabled by default in favor of --max_rel_d_nu"))
 parser.add_argument("--min_epochs", type=int, default=None,
                     help=_("Minimum number of base training epochs before early stopping is armed (default: v2 warmup=10, legacy warmup=50, molcalib=20)"))
 parser.add_argument("--eval_every", type=int, default=None,
@@ -138,6 +140,8 @@ for u in unknown:
             args.lambda_penalty = float(v)
         elif k == "lr":
             args.lr = float(v)
+        elif k in ("max_rel_d_nu", "rel_d_nu"):
+            args.max_rel_d_nu = float(v)
         elif k in ("max_d_nu", "d_nu"):
             args.max_d_nu = float(v)
         elif k == "min_epochs":
@@ -454,8 +458,9 @@ def train(infile, outfile, seed):
 
     EVAL_EVERY = args.eval_every if args.eval_every is not None else (1 if ARCH == 'v2' else 5)
     PLOT_EVERY = args.plot_every if args.plot_every is not None else 5
-    MAX_D_NU = args.max_d_nu
-    MIN_TE_NU = 2.5 if ARCH == 'v2' else 2.0
+    # With free-bounds ECDF fitting, healthy 1H warmup/molcalib sits around nu~1.8-2.2,
+    # while true Cauchy collapse drops near nu<=1.3; use 1.5 for v2 (keep 2.0 for legacy).
+    MIN_TE_NU = 1.5 if ARCH == 'v2' else 2.0
     DF_PATIENCE = 3 if ARCH == 'v2' else 2
     ES_PATIENCE = 15 if ARCH == 'v2' else 20
 
@@ -468,8 +473,28 @@ def train(infile, outfile, seed):
             opt_params['weight_decay'] = 1e-4
         
         stage_max_epochs = MAX_EPOCHS
-        default_min_ep = (10 if ARCH == 'v2' else 50) if stage_protocol == 'warmup' else 20
+        if stage_protocol == 'warmup':
+            default_min_ep = 10 if ARCH == 'v2' else 50
+            default_rel_d_nu = 0.18
+        else:
+            default_min_ep = 5 if ARCH == 'v2' else 20
+            default_rel_d_nu = 0.25
         stage_min_epochs = args.min_epochs if args.min_epochs is not None else default_min_ep
+
+        # Relative Student-t df divergence is the default (scale-invariant across noisy & clean datasets).
+        # Passing --max_d_nu explicitly (without --max_rel_d_nu) restores legacy absolute mode.
+        if args.max_rel_d_nu is not None:
+            stage_max_rel_d_nu = float(args.max_rel_d_nu)
+            stage_max_d_nu = None
+            df_thresh_str = f"max_rel_d_nu={stage_max_rel_d_nu}"
+        elif args.max_d_nu is not None:
+            stage_max_rel_d_nu = None
+            stage_max_d_nu = float(args.max_d_nu)
+            df_thresh_str = f"max_d_nu={stage_max_d_nu}"
+        else:
+            stage_max_rel_d_nu = default_rel_d_nu
+            stage_max_d_nu = None
+            df_thresh_str = f"max_rel_d_nu={stage_max_rel_d_nu}"
         val_criterion = None
 
         print("\n" + "="*60)
@@ -479,7 +504,7 @@ def train(infile, outfile, seed):
                 print(
                     f"=== RUNNING STAGE: MOLCALIB ({net_name}, BETA-NLL, beta={BETA}, norm={CM_NORM}, "
                     f"lambda={LAMBDA_PENALTY}, lr={opt_params['lr']}, eval_every={EVAL_EVERY}, "
-                    f"max_d_nu={MAX_D_NU}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
+                    f"{df_thresh_str}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
                 )
                 criterion = nets.BetaNLLCalibrationLoss(
                     beta=BETA,
@@ -494,7 +519,7 @@ def train(infile, outfile, seed):
                     cm_norm=CM_NORM,
                 )
             else:
-                print(f"=== RUNNING STAGE: MOLCALIB (FINE-TUNING, norm={CM_NORM}, lambda={LAMBDA_PENALTY}, lr={opt_params['lr']}, max_d_nu={MAX_D_NU}, min_epochs={stage_min_epochs}) ===")
+                print(f"=== RUNNING STAGE: MOLCALIB (FINE-TUNING, norm={CM_NORM}, lambda={LAMBDA_PENALTY}, lr={opt_params['lr']}, {df_thresh_str}, min_epochs={stage_min_epochs}) ===")
                 criterion = nets.NormUncertainCalibrationLoss(mu_scale_t, std_scale_t,
                                                               std_regularize=loss_config['std_regularize'],
                                                               lambda_penalty=LAMBDA_PENALTY,
@@ -515,13 +540,13 @@ def train(infile, outfile, seed):
                     f"max_std={np.sqrt(net_params['max_var']):.4g} ppm, "
                     f"lr={opt_params['lr']}, wd={opt_params['weight_decay']}, dropout={net_params.get('dropout', 0.0)}, "
                     f"eval_every={EVAL_EVERY}, plot_every={PLOT_EVERY}, "
-                    f"max_d_nu={MAX_D_NU}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
+                    f"{df_thresh_str}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
                 )
                 criterion = nets.BetaNLLLoss(beta=BETA, min_var=net_params['min_var'])
                 # Evaluate validation & early stopping with exact unweighted Gaussian NLL (beta=0.0)
                 val_criterion = nets.BetaNLLLoss(beta=0.0, min_var=net_params['min_var'])
             else:
-                print(f"=== RUNNING STAGE: WARMUP (STANDARD, lr={opt_params['lr']}, max_d_nu={MAX_D_NU}, min_epochs={stage_min_epochs}) ===")
+                print(f"=== RUNNING STAGE: WARMUP (STANDARD, lr={opt_params['lr']}, {df_thresh_str}, min_epochs={stage_min_epochs}) ===")
                 criterion = nets.NormUncertainLoss(mu_scale_t, std_scale_t,
                                                    std_regularize=loss_config['std_regularize'])
             stage_max_epochs = min(MAX_EPOCHS, 300)
@@ -603,13 +628,15 @@ def train(infile, outfile, seed):
                                                 checkpoint_func= checkpoint_func,
                                                 plot_func=eval_and_plot_epoch,
                                                 stage=stage_protocol,
-                                                max_d_nu=MAX_D_NU,
+                                                max_d_nu=stage_max_d_nu,
+                                                max_rel_d_nu=stage_max_rel_d_nu,
                                                 df_patience=DF_PATIENCE,
                                                 min_te_nu=MIN_TE_NU,
                                                 min_epochs=stage_min_epochs,
                                                 val_criterion=val_criterion,
                                                 eval_every=EVAL_EVERY,
-                                                patience=ES_PATIENCE)
+                                                patience=ES_PATIENCE,
+                                                molcalib_metric=('loss' if LOSS_TYPE == 'beta_nll' else 'mae_cal'))
         writer.close()
 
         best_state_path = os.path.join(CHECKPOINT_DIR, f"{STAGE_MODEL_NAME}.best.state")

@@ -372,13 +372,15 @@ def generic_runner(net, optimizer, scheduler, criterion,
                    checkpoint_func = None,
                    plot_func = None,
                    stage='warmup',
-                   max_d_nu=0.42,
+                   max_d_nu=None,
+                   max_rel_d_nu=None,
                    df_patience=2,
                    min_te_nu=2.0,
                    min_epochs=None,
                    val_criterion=None,
                    eval_every=5,
-                   patience=20):
+                   patience=20,
+                   molcalib_metric='mae_cal'):
 
     eval_criterion = val_criterion if val_criterion is not None else criterion
     eval_every = max(1, int(eval_every))
@@ -390,17 +392,20 @@ def generic_runner(net, optimizer, scheduler, criterion,
     if min_epochs is None:
         min_epochs = 50 if stage == 'warmup' else 20
 
-    # Initialize early stopping with Student-t df divergence (d_nu = df_train - df_test) monitoring
+    # Initialize early stopping with relative Student-t df divergence
+    # (rel_d_nu = (df_train - df_test) / df_test; optional absolute max_d_nu fallback)
     # and a minimum base training period (min_epochs) before stopping rules become active.
     early_stopping = EarlyStopping(
         patience=patience,
         min_delta=1e-4,
         stage=stage,
         max_d_nu=max_d_nu,
+        max_rel_d_nu=max_rel_d_nu,
         df_patience=df_patience,
         min_te_nu=min_te_nu,
         min_epochs=min_epochs,
         eval_every=eval_every,
+        molcalib_metric=molcalib_metric,
     )
 
     # Keep a snapshot of the last known finite weights so any transient numerical spike can be recovered
@@ -655,24 +660,39 @@ class EarlyStopping:
     Early stopping with automatic restoration of the best model weights, monitoring:
     1) Base training guard (min_epochs and scale <= 3.0): early stopping counters are disarmed
        until the model completes initial convergence;
-    2) Student-t degrees-of-freedom divergence d_nu = df_train - df_test
-       (for warmup, threshold = max_d_nu = 0.42; for molcalib, an additional +max_d_nu budget
-       is added on top of initial d_nu_0, capped at 2 * max_d_nu = 0.84 < 1.0);
+    2) Relative Student-t degrees-of-freedom divergence rel_d_nu = (df_train - df_test) / df_test
+       (scale-invariant across both noisy datasets with nu~2.5 and cleaned datasets with nu~4.5;
+       defaults: 0.18 for warmup, 0.25 for molcalib without zero-start penalty; optional legacy
+       absolute max_d_nu override is still supported);
     3) Minimum allowed test degrees of freedom (te_nu >= min_te_nu = 2.0, ensuring finite variance
        of the test z-score distribution);
-    4) Stage-appropriate quality metric (Test NLL Loss for warmup, calibrated Test MAE_cal for molcalib),
-       updating best_state only while d_nu remains within the valid threshold.
+    4) Stage-appropriate quality metric (Test NLL Loss for warmup, Val Total Loss or calibrated
+       Test MAE_cal for molcalib), updating best_state only while df divergence stays within bounds.
     """
     def __init__(self, patience=20, min_delta=1e-4, stage='warmup',
-                 max_d_nu=0.42, df_patience=2, min_te_nu=2.0, min_epochs=0, eval_every=5):
+                 max_d_nu=None, max_rel_d_nu=None, df_patience=2, min_te_nu=2.0, min_epochs=0, eval_every=5,
+                 molcalib_metric='mae_cal'):
         self.patience = patience
         self.min_delta = min_delta
         self.stage = stage
-        self.max_d_nu = max_d_nu
         self.df_patience = df_patience
         self.min_te_nu = min_te_nu
         self.min_epochs = min_epochs
         self.eval_every = max(1, int(eval_every))
+        self.molcalib_metric = str(molcalib_metric)
+
+        if max_rel_d_nu is not None:
+            self.use_rel_d_nu = True
+            self.max_rel_d_nu = float(max_rel_d_nu)
+            self.max_d_nu = None
+        elif max_d_nu is not None:
+            self.use_rel_d_nu = False
+            self.max_d_nu = float(max_d_nu)
+            self.max_rel_d_nu = None
+        else:
+            self.use_rel_d_nu = True
+            self.max_rel_d_nu = 0.18 if stage == 'warmup' else 0.25
+            self.max_d_nu = None
 
         self.counter = 0
         self.df_counter = 0
@@ -682,9 +702,18 @@ class EarlyStopping:
         self.stop_reason = ""
         self.best_state = None
         self.initial_d_nu = None
-        self.d_nu_limit = max_d_nu if stage == 'warmup' else (2.0 * max_d_nu)
+        self.initial_rel_d_nu = None
+        if self.use_rel_d_nu:
+            self.rel_d_nu_limit = self.max_rel_d_nu
+            self.d_nu_limit = None
+        else:
+            self.rel_d_nu_limit = None
+            self.d_nu_limit = self.max_d_nu if stage == 'warmup' else (2.0 * self.max_d_nu)
         self.is_overfitting_df = False
-        self.metric_name = "Test MAE_cal" if stage == 'molcalib' else "Test Loss"
+        if stage == 'molcalib':
+            self.metric_name = "Val Total Loss" if self.molcalib_metric == 'loss' else "Test MAE_cal"
+        else:
+            self.metric_name = "Test Loss"
 
     def __call__(self, val_loss, model, epoch_i=0, val_pattern_mae=None, metrics_row=None):
         if not np.isfinite(val_loss):
@@ -693,10 +722,16 @@ class EarlyStopping:
             return
 
         # Select target quality metric for best checkpoint tracking:
-        # - warmup: val_loss (NLL)
-        # - molcalib: te_mae_cal (from metrics_row on 10-epoch intervals) or val_pattern_mae
+        # - warmup: val_loss (unweighted NLL)
+        # - molcalib (beta_nll / loss): calibrated Val Total Loss (exact NLL_cal + lambda * C_m penalty)
+        # - molcalib (legacy mae_cal): calibrated pattern MAE (te_mae_cal / val_pattern_mae)
         if self.stage == 'molcalib':
-            if metrics_row is not None and np.isfinite(metrics_row.get('te_mae_cal', np.nan)):
+            if self.molcalib_metric == 'loss':
+                if metrics_row is not None and np.isfinite(metrics_row.get('te_tot_loss', np.nan)):
+                    target_val = float(metrics_row['te_tot_loss'])
+                else:
+                    target_val = float(val_loss)
+            elif metrics_row is not None and np.isfinite(metrics_row.get('te_mae_cal', np.nan)):
                 target_val = float(metrics_row['te_mae_cal'])
             elif val_pattern_mae is not None and np.isfinite(val_pattern_mae):
                 target_val = float(val_pattern_mae)
@@ -710,32 +745,55 @@ class EarlyStopping:
         tr_sc = metrics_row.get(sc_key, 1.0) if metrics_row is not None else 1.0
         in_base_training = (epoch_i < self.min_epochs) or (np.isfinite(tr_sc) and tr_sc > 3.0)
 
-        # 1. Check Student-t degrees-of-freedom divergence (d_nu = tr_nu - te_nu) every 10 epochs
-        # once base training has converged (epoch_i >= min_epochs, scale <= 3.0, and nu < 20).
-        if metrics_row is not None and self.max_d_nu is not None and self.max_d_nu > 0:
+        # 1. Check Student-t degrees-of-freedom divergence once base training has converged
+        # (epoch_i >= min_epochs, scale <= 3.0, and nu < 20).
+        df_enabled = (
+            (self.use_rel_d_nu and self.max_rel_d_nu is not None and self.max_rel_d_nu > 0)
+            or ((not self.use_rel_d_nu) and self.max_d_nu is not None and self.max_d_nu > 0)
+        )
+        if metrics_row is not None and df_enabled:
             d_nu_key = 'd_nu_cal' if self.stage == 'molcalib' else 'd_nu_raw'
+            rel_key = 'rel_d_nu_cal' if self.stage == 'molcalib' else 'rel_d_nu_raw'
             tr_nu_key = 'tr_nu_cal' if self.stage == 'molcalib' else 'tr_nu_raw'
             te_nu_key = 'te_nu_cal' if self.stage == 'molcalib' else 'te_nu_raw'
 
             d_nu = metrics_row.get(d_nu_key, np.nan)
             tr_nu = metrics_row.get(tr_nu_key, np.nan)
             te_nu = metrics_row.get(te_nu_key, np.nan)
+            rel_d_nu = metrics_row.get(rel_key, np.nan)
+            if not np.isfinite(rel_d_nu) and np.isfinite(d_nu) and np.isfinite(te_nu) and te_nu > 0:
+                rel_d_nu = d_nu / te_nu
 
-            if np.isfinite(d_nu) and np.isfinite(tr_nu) and np.isfinite(te_nu) and tr_nu < 20.0 and te_nu < 20.0:
-                # Record baseline initial_d_nu for molcalib once the scale is calibrated (tr_sc <= 3.0)
-                if self.initial_d_nu is None and (not np.isfinite(tr_sc) or tr_sc <= 3.0):
-                    self.initial_d_nu = max(0.0, float(d_nu))
-                    if self.stage == 'molcalib':
-                        two_stage_cap = 2.0 * self.max_d_nu
-                        if self.initial_d_nu < two_stage_cap - 0.10:
-                            self.d_nu_limit = min(self.initial_d_nu + self.max_d_nu, two_stage_cap)
+            if np.isfinite(d_nu) and np.isfinite(tr_nu) and np.isfinite(te_nu) and te_nu > 0 and tr_nu < 20.0 and te_nu < 20.0:
+                if self.use_rel_d_nu:
+                    if self.initial_rel_d_nu is None and (not np.isfinite(tr_sc) or tr_sc <= 3.0):
+                        self.initial_rel_d_nu = max(0.0, float(rel_d_nu))
+                        if self.stage == 'molcalib':
+                            # Full max_rel_d_nu budget even when starting cleanly at initial_rel_d_nu ~= 0,
+                            # plus headroom (capped at 1.5x) when fine-tuning from a warm checkpoint.
+                            self.rel_d_nu_limit = min(
+                                max(self.max_rel_d_nu, self.initial_rel_d_nu + 0.5 * self.max_rel_d_nu),
+                                1.5 * self.max_rel_d_nu,
+                            )
                         else:
-                            self.d_nu_limit = self.initial_d_nu + 0.5 * self.max_d_nu
-                    else:
-                        self.d_nu_limit = self.max_d_nu
-                    print(_("  [EarlyStop DF] Initial divergence {d_nu_key} = {d_nu:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Stage '{stage}' threshold: {limit:.2f}",
-                            d_nu_key=d_nu_key, d_nu=d_nu, tr_nu=tr_nu, te_nu=te_nu,
-                            stage=self.stage, limit=self.d_nu_limit))
+                            self.rel_d_nu_limit = self.max_rel_d_nu
+                        print(_("  [EarlyStop DF] Initial relative divergence {rel_key} = {rel_d_nu:.3f} (d_nu={d_nu:.2f}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Stage '{stage}' threshold: {limit:.3f}",
+                                rel_key=rel_key, rel_d_nu=rel_d_nu, d_nu=d_nu, tr_nu=tr_nu, te_nu=te_nu,
+                                stage=self.stage, limit=self.rel_d_nu_limit))
+                else:
+                    if self.initial_d_nu is None and (not np.isfinite(tr_sc) or tr_sc <= 3.0):
+                        self.initial_d_nu = max(0.0, float(d_nu))
+                        if self.stage == 'molcalib':
+                            two_stage_cap = 2.0 * self.max_d_nu
+                            if self.initial_d_nu < two_stage_cap - 0.10:
+                                self.d_nu_limit = min(max(self.initial_d_nu + self.max_d_nu, 1.5 * self.max_d_nu), two_stage_cap)
+                            else:
+                                self.d_nu_limit = self.initial_d_nu + 0.5 * self.max_d_nu
+                        else:
+                            self.d_nu_limit = self.max_d_nu
+                        print(_("  [EarlyStop DF] Initial divergence {d_nu_key} = {d_nu:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Stage '{stage}' threshold: {limit:.2f}",
+                                d_nu_key=d_nu_key, d_nu=d_nu, tr_nu=tr_nu, te_nu=te_nu,
+                                stage=self.stage, limit=self.d_nu_limit))
 
                 if in_base_training:
                     self.is_overfitting_df = False
@@ -743,15 +801,26 @@ class EarlyStopping:
                     print(_("  [EarlyStop Base] Epoch {epoch_i} < min_epochs ({min_epochs}) or scale={sc:.2f} > 3.0: early stopping disarmed during initial convergence.",
                             epoch_i=epoch_i, min_epochs=self.min_epochs, sc=float(tr_sc) if np.isfinite(tr_sc) else 0.0))
                 else:
-                    df_violated = (d_nu > self.d_nu_limit) or (te_nu < self.min_te_nu)
+                    if self.use_rel_d_nu:
+                        div_violated = rel_d_nu > self.rel_d_nu_limit
+                        df_violated = div_violated or (te_nu < self.min_te_nu)
+                        reason_detail = (
+                            f"{rel_key}={rel_d_nu:.3f} > {self.rel_d_nu_limit:.3f} (d_nu={d_nu:.2f})"
+                            if div_violated
+                            else f"{te_nu_key}={te_nu:.2f} < {self.min_te_nu:.2f}"
+                        )
+                    else:
+                        div_violated = d_nu > self.d_nu_limit
+                        df_violated = div_violated or (te_nu < self.min_te_nu)
+                        reason_detail = (
+                            f"{d_nu_key}={d_nu:.2f} > {self.d_nu_limit:.2f}"
+                            if div_violated
+                            else f"{te_nu_key}={te_nu:.2f} < {self.min_te_nu:.2f}"
+                        )
+
                     if df_violated:
                         self.is_overfitting_df = True
                         self.df_counter += 1
-                        reason_detail = (
-                            f"{d_nu_key}={d_nu:.2f} > {self.d_nu_limit:.2f}"
-                            if d_nu > self.d_nu_limit
-                            else f"{te_nu_key}={te_nu:.2f} < {self.min_te_nu:.2f}"
-                        )
                         print(_("  [EarlyStop DF] Student-t overfitting threshold exceeded ({detail}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). DF counter: {cnt}/{patience} (best weights locked at epoch {best_epoch}).",
                                 detail=reason_detail, tr_nu=tr_nu, te_nu=te_nu,
                                 cnt=self.df_counter, patience=self.df_patience, best_epoch=self.best_epoch))
@@ -765,8 +834,13 @@ class EarlyStopping:
                     else:
                         self.is_overfitting_df = False
                         self.df_counter = 0
-                        print(_("  [EarlyStop DF] Student-t within bounds: {d_nu_key}={d_nu:.2f} <= {limit:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).",
-                                d_nu_key=d_nu_key, d_nu=d_nu, limit=self.d_nu_limit, tr_nu=tr_nu, te_nu=te_nu))
+                        if self.use_rel_d_nu:
+                            print(_("  [EarlyStop DF] Student-t within bounds: {rel_key}={rel_d_nu:.3f} <= {limit:.3f} (d_nu={d_nu:.2f}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).",
+                                    rel_key=rel_key, rel_d_nu=rel_d_nu, limit=self.rel_d_nu_limit,
+                                    d_nu=d_nu, tr_nu=tr_nu, te_nu=te_nu))
+                        else:
+                            print(_("  [EarlyStop DF] Student-t within bounds: {d_nu_key}={d_nu:.2f} <= {limit:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).",
+                                    d_nu_key=d_nu_key, d_nu=d_nu, limit=self.d_nu_limit, tr_nu=tr_nu, te_nu=te_nu))
 
         # 2. Update best model weights and evaluate patience on the target metric
         if self.best_loss is None:

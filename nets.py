@@ -1110,13 +1110,17 @@ class ProbabilisticResNetHead(nn.Module):
         self.var_fc2 = nn.Linear(var_h, out_dim)
 
     def forward(self, x):
-        h = self.norm_in(F.relu(self.lin_in(x)))
-        for blk in self.blocks:
-            h = blk(h)
-        mu = self.mu_out(h).float()
-        raw_var = self.var_fc2(F.relu(self.var_fc1(h))).float()
-        var = F.softplus(raw_var + self.init_var_offset) + self.min_var
-        var = torch.clamp(var, min=self.min_var, max=self.max_var)
+        # Run readout heads in full float32 (outside bfloat16/float16 autocast) to prevent
+        # 0.25-1.0 ppm bfloat16 grid quantization at high 13C shifts (>100 ppm) and collapse
+        # of epistemic ensemble variance across heads.
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            h = self.norm_in(F.relu(self.lin_in(x.float())))
+            for blk in self.blocks:
+                h = blk(h)
+            mu = self.mu_out(h)
+            raw_var = self.var_fc2(F.relu(self.var_fc1(h)))
+            var = F.softplus(raw_var + self.init_var_offset) + self.min_var
+            var = torch.clamp(var, min=self.min_var, max=self.max_var)
         return mu, var
 
 
@@ -1251,28 +1255,30 @@ class NMRResPredictV2(nn.Module):
         for layer in self.layers:
             x = layer(G1, G2, G3_diag, G_deg, x, spatial_mat=spatial_mat, spatial_deg=spatial_deg, mask=atom_mask)
 
-        head_mus = []
-        head_vars = []
-        for head in self.heads:
-            mu_k, var_k = head(x)
-            head_mus.append(mu_k)
-            head_vars.append(var_k)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x_fp32 = x.float()
+            head_mus = []
+            head_vars = []
+            for head in self.heads:
+                mu_k, var_k = head(x_fp32)
+                head_mus.append(mu_k)
+                head_vars.append(var_k)
 
-        head_mu = torch.stack(head_mus, dim=0)    # (K, B, N, D)
-        head_var = torch.stack(head_vars, dim=0)  # (K, B, N, D)
+            head_mu = torch.stack(head_mus, dim=0)    # (K, B, N, D) float32
+            head_var = torch.stack(head_vars, dim=0)  # (K, B, N, D) float32
 
-        # Law of Total Variance (Gaussian Mixture moment matching)
-        mu = head_mu.mean(dim=0)
-        var_alea = head_var.mean(dim=0)
-        if self.mixture_n > 1:
-            var_epi = ((head_mu - mu.unsqueeze(0)) ** 2).mean(dim=0)
-        else:
-            var_epi = torch.zeros_like(mu)
+            # Law of Total Variance (Gaussian Mixture moment matching) in float32
+            mu = head_mu.mean(dim=0)
+            var_alea = head_var.mean(dim=0)
+            if self.mixture_n > 1:
+                var_epi = ((head_mu - mu.unsqueeze(0)) ** 2).mean(dim=0)
+            else:
+                var_epi = torch.zeros_like(mu)
 
-        var_total = torch.clamp(var_alea + var_epi, min=self.min_var, max=self.max_var)
-        std_total = torch.sqrt(var_total)
-        std_alea = torch.sqrt(torch.clamp(var_alea, min=self.min_var))
-        std_epi = torch.sqrt(torch.clamp(var_epi, min=0.0) + 1e-12)
+            var_total = torch.clamp(var_alea + var_epi, min=self.min_var, max=self.max_var)
+            std_total = torch.sqrt(var_total)
+            std_alea = torch.sqrt(torch.clamp(var_alea, min=self.min_var))
+            std_epi = torch.sqrt(torch.clamp(var_epi, min=0.0) + 1e-12)
 
         ret = {
             'mu': mu,

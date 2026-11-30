@@ -83,6 +83,10 @@ RU_MESSAGES = {
         "Явный шаг обучения (learning rate). По умолчанию: warmup=1e-4, molcalib=3e-5",
     "Explicit learning rate. Default: v2=5e-4, legacy warmup=1e-4, molcalib=3e-5":
         "Явный шаг обучения (learning rate). По умолчанию: v2=5e-4, legacy warmup=1e-4, molcalib=3e-5",
+    "Allowed relative Student-t df divergence (df_train - df_test) / df_test. Default: 0.18 for warmup, 0.25 for molcalib":
+        "Допустимое относительное расхождение степеней свободы Стьюдента (df_train - df_test) / df_test (по умолчанию: 0.18 для warmup, 0.25 для molcalib)",
+    "Legacy absolute Student-t df divergence override (df_train - df_test). Disabled by default in favor of --max_rel_d_nu":
+        "Устаревший абсолютный порог расхождения степеней свободы (df_train - df_test). По умолчанию отключен в пользу --max_rel_d_nu",
     "Allowed per-stage increase in Student-t df divergence (df_train - df_test). Default: 0.42 (two-stage cap <= 0.84)":
         "Допустимый прирост разницы степеней свободы Стьюдента (df_train - df_test) на один этап (по умолчанию: 0.42, суммарно за два этапа <= 0.84)",
     "Minimum number of base training epochs before early stopping is armed (default: v2 warmup=10, legacy warmup=50, molcalib=20)":
@@ -137,12 +141,16 @@ RU_MESSAGES = {
         "NaN/Inf в валидационном Loss на эпохе {epoch_i}",
     "  [EarlyStop Base] Epoch {epoch_i} < min_epochs ({min_epochs}) or scale={sc:.2f} > 3.0: early stopping disarmed during initial convergence.":
         "  [EarlyStop База] Эпоха {epoch_i} < min_epochs ({min_epochs}) или scale={sc:.2f} > 3.0: критерии остановки отключены на время начальной сходимости.",
+    "  [EarlyStop DF] Initial relative divergence {rel_key} = {rel_d_nu:.3f} (d_nu={d_nu:.2f}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Stage '{stage}' threshold: {limit:.3f}":
+        "  [EarlyStop DF] Начальное относительное расхождение {rel_key} = {rel_d_nu:.3f} (d_nu={d_nu:.2f}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Порог этапа '{stage}': {limit:.3f}",
     "  [EarlyStop DF] Initial divergence {d_nu_key} = {d_nu:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Stage '{stage}' threshold: {limit:.2f}":
         "  [EarlyStop DF] Начальное расхождение {d_nu_key} = {d_nu:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Порог остановки этапа '{stage}': {limit:.2f}",
     "  [EarlyStop DF] Student-t overfitting threshold exceeded ({detail}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). DF counter: {cnt}/{patience} (best weights locked at epoch {best_epoch}).":
         "  [EarlyStop DF] Превышен порог переобучения Стьюдента ({detail}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}). Счетчик DF: {cnt}/{patience} (лучшие веса зафиксированы на эпохе {best_epoch}).",
     "Student-t degrees-of-freedom divergence exceeded threshold ({detail}) for {cnt} consecutive checks.":
         "Расхождение степеней свободы Стьюдента превысило порог ({detail}) {cnt} проверки подряд.",
+    "  [EarlyStop DF] Student-t within bounds: {rel_key}={rel_d_nu:.3f} <= {limit:.3f} (d_nu={d_nu:.2f}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).":
+        "  [EarlyStop DF] Норма Стьюдента: {rel_key}={rel_d_nu:.3f} <= {limit:.3f} (d_nu={d_nu:.2f}, tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).",
     "  [EarlyStop DF] Student-t within bounds: {d_nu_key}={d_nu:.2f} <= {limit:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).":
         "  [EarlyStop DF] Норма Стьюдента: {d_nu_key}={d_nu:.2f} <= {limit:.2f} (tr_nu={tr_nu:.2f}, te_nu={te_nu:.2f}).",
     "  [EarlyStop] Initialized at epoch {epoch_i}: {metric_name} = {best_loss:.4f}":
@@ -191,6 +199,8 @@ RU_MESSAGES = {
         "{title_prefix}: Сдвиг молекулы (C_m) [ppm] [1-99 перцентиль]",
     "Frequency (molecules)":
         "Частота (молекулы)",
+    "  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae_cal={te_mae_cal:.4f}, d_nu_cal={d_nu_cal:.2f}, rel_d_nu_cal={rel_d_nu_cal:.3f}, ratio_sc_cal={ratio_sc_cal:.2f})":
+        "  [Metrics Ep {epoch_i:04d}] Записана строка метрик в: {path} (te_mae_cal={te_mae_cal:.4f}, d_nu_cal={d_nu_cal:.2f}, rel_d_nu_cal={rel_d_nu_cal:.3f}, ratio_sc_cal={ratio_sc_cal:.2f})",
     "  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae_cal={te_mae_cal:.4f}, d_nu_cal={d_nu_cal:.2f}, ratio_sc_cal={ratio_sc_cal:.2f})":
         "  [Metrics Ep {epoch_i:04d}] Записана строка метрик в: {path} (te_mae_cal={te_mae_cal:.4f}, d_nu_cal={d_nu_cal:.2f}, ratio_sc_cal={ratio_sc_cal:.2f})",
     "  [Plot] Skipping plot save {path}: insufficient valid data (possible NaN).":
@@ -213,6 +223,8 @@ RU_MESSAGES = {
         "Ядро: {spect_set} | Протокол: {protocol} (вычитание C_m={apply_str}) | std_reg={std_reg}",
     "Nucleus: {spect_set} | Loss: {loss_type} | Protocol: {protocol} (subtract C_m={apply_str}) | std_reg={std_reg}":
         "Ядро: {spect_set} | Лосс: {loss_type} | Протокол: {protocol} (вычитание C_m={apply_str}) | std_reg={std_reg}",
+    "  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae={te_mae:.4f}, te_rmse={te_rmse:.4f}, te_nll={te_nll:.4f}, cov68={cov68:.3f}, cov95={cov95:.3f}, {rel_key}={rel_val:.3f})":
+        "  [Metrics Ep {epoch_i:04d}] Записана строка метрик в: {path} (te_mae={te_mae:.4f}, te_rmse={te_rmse:.4f}, te_nll={te_nll:.4f}, cov68={cov68:.3f}, cov95={cov95:.3f}, {rel_key}={rel_val:.3f})",
     "  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae={te_mae:.4f}, te_rmse={te_rmse:.4f}, te_nll={te_nll:.4f}, cov68={cov68:.3f}, cov95={cov95:.3f}, d_nu_raw={d_nu_raw:.2f})":
         "  [Metrics Ep {epoch_i:04d}] Записана строка метрик в: {path} (te_mae={te_mae:.4f}, te_rmse={te_rmse:.4f}, te_nll={te_nll:.4f}, cov68={cov68:.3f}, cov95={cov95:.3f}, d_nu_raw={d_nu_raw:.2f})",
     "Explicit loss type override (if omitted, inferred from metadata or filename)":

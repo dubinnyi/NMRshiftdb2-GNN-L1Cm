@@ -5,7 +5,11 @@
 original_*
 .ruffus_history.sqlite
 checkpoints_13C/
+checkpoints_1H/
+plots_13C/
+plots_1H/
 logs.13C/
+logs.1H
 *.out
 *.json
 *.meta

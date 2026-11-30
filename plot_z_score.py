@@ -6,6 +6,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import scipy.stats as stats
+from scipy.optimize import least_squares
 import torch
 import argparse
 import json
@@ -54,19 +55,98 @@ def epoch_res_to_df(res, tgt_nucs):
     return pd.concat(dfs, ignore_index=True)
 
 
+def fit_student_t_ecdf(z_values, n_grid=2000, free_bounds=True, return_bounds=False):
+    """
+    Fit Student-t parameters (nu, loc, scale) by fitting the theoretical CDF directly
+    to the empirical CDF (ECDF) via nonlinear least squares (Cramer-von Mises L2):
+
+        y_emp(x)  ~=  (stats.t.cdf(x, nu, loc, scale) - cdf_lo) / (cdf_hi - cdf_lo)
+
+    When `free_bounds=True` (default), the lower and upper CDF asymptotes (`cdf_lo` in
+    [-0.15, 0.25], `cdf_hi` in [0.75, 1.15]) are fitted jointly alongside (nu, loc, scale):
+      - If tails are truncated/removed (e.g., 5% or 10% cut), `cdf_lo > 0` and `cdf_hi < 1`
+        automatically absorb the removed tail mass so `nu` is NOT inflated upward.
+      - If extreme outliers remain inside the sample (e.g., 1% misassignments at |z|>10),
+        `cdf_lo < 0` and `cdf_hi > 1` absorb the outlier fraction so `nu` is NOT dragged down.
+
+    Returns `(nu, loc, scale)` by default, or `(nu, loc, scale, cdf_lo, cdf_hi)` if
+    `return_bounds=True`.
+    """
+    arr = np.asarray(z_values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
+    if n < 5:
+        return (np.nan, np.nan, np.nan, np.nan, np.nan) if return_bounds else (np.nan, np.nan, np.nan)
+
+    a_sort = np.sort(arr)
+    if n > n_grid:
+        idx = np.linspace(0, n - 1, n_grid).astype(np.int64)
+        x = a_sort[idx]
+        y = (idx + 0.5) / float(n)
+    else:
+        x = a_sort
+        y = (np.arange(n, dtype=np.float64) + 0.5) / float(n)
+
+    loc0 = float(np.median(a_sort))
+    q75, q25 = np.percentile(a_sort, [75.0, 25.0])
+    iqr_sc = float((q75 - q25) / 1.3489795003921634)
+    std_sc = float(np.std(a_sort))
+    sc0 = max(iqr_sc, std_sc * 0.5, 1e-4)
+    if not np.isfinite(sc0) or sc0 <= 0.0:
+        return (np.nan, np.nan, np.nan, np.nan, np.nan) if return_bounds else (np.nan, np.nan, np.nan)
+
+    try:
+        if free_bounds:
+            def _resid(params):
+                nu, loc, sc, cdf_lo, cdf_hi = params
+                return (stats.t.cdf(x, nu, loc, sc) - cdf_lo) / (cdf_hi - cdf_lo) - y
+
+            res = least_squares(
+                _resid,
+                x0=[4.0, loc0, sc0, 0.0, 1.0],
+                bounds=([1.05, -np.inf, 1e-6, -0.15, 0.75], [100.0, np.inf, np.inf, 0.25, 1.15]),
+                method='trf',
+            )
+            nu, loc, scale, cdf_lo, cdf_hi = [float(v) for v in res.x]
+        else:
+            def _resid(params):
+                return stats.t.cdf(x, params[0], params[1], params[2]) - y
+
+            res = least_squares(
+                _resid,
+                x0=[4.0, loc0, sc0],
+                bounds=([1.05, -np.inf, 1e-6], [100.0, np.inf, np.inf]),
+                method='trf',
+            )
+            nu, loc, scale = float(res.x[0]), float(res.x[1]), float(res.x[2])
+            cdf_lo, cdf_hi = 0.0, 1.0
+
+        if np.isfinite(nu) and np.isfinite(loc) and np.isfinite(scale):
+            return (nu, loc, scale, cdf_lo, cdf_hi) if return_bounds else (nu, loc, scale)
+    except Exception:
+        pass
+
+    # Safe fallback if ECDF optimizer encounters a degenerate input
+    try:
+        nu, loc, scale = stats.t.fit(a_sort[:50000] if n > 50000 else a_sort)
+        return (float(nu), float(loc), float(scale), 0.0, 1.0) if return_bounds else (float(nu), float(loc), float(scale))
+    except Exception:
+        return (np.nan, np.nan, np.nan, np.nan, np.nan) if return_bounds else (np.nan, np.nan, np.nan)
+
+
 def analyze_and_plot_z(z_values, title_prefix, axes, n_atoms=None, n_mols=None, filename=""):
     z_values = z_values[np.isfinite(z_values)]
-    if len(z_values) < 2:
+    if len(z_values) < 5:
         print(_("[{title_prefix}] WARNING: z-score array is empty (model weights may contain NaN). Skipping plot.",
                 title_prefix=title_prefix))
         return
 
-    nu, loc, scale = stats.t.fit(z_values)
-    print(f"[{title_prefix}] Z-score t-Student fit: nu (df) = {nu:.2f}, loc = {loc:.4f}, scale = {scale:.4f}")
+    nu, loc, scale, cdf_lo, cdf_hi = fit_student_t_ecdf(z_values, free_bounds=True, return_bounds=True)
+    print(f"[{title_prefix}] Z-score t-Student ECDF fit: nu (df) = {nu:.2f}, loc = {loc:.4f}, scale = {scale:.4f}, cdf_bounds = [{cdf_lo:+.4f}, {cdf_hi:.4f}]")
 
     x = np.linspace(-8, 8, 1000)
     pdf_t = stats.t.pdf(x, nu, loc, scale)
-    cdf_t = stats.t.cdf(x, nu, loc, scale)
+    cdf_t = np.clip((stats.t.cdf(x, nu, loc, scale) - cdf_lo) / (cdf_hi - cdf_lo), 0.0, 1.0)
     pdf_norm = stats.norm.pdf(x, 0, 1)
     cdf_norm = stats.norm.cdf(x, 0, 1)
 
@@ -253,16 +333,8 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
         z_raw = (delta_raw / std_real).replace([np.inf, -np.inf], np.nan).dropna().values
         z_cal = (delta_cal / std_real).replace([np.inf, -np.inf], np.nan).dropna().values
 
-        def _fast_t_fit(arr):
-            if len(arr) < 2:
-                return np.nan, np.nan, np.nan
-            if len(arr) > 50000:
-                idx = np.random.RandomState(42).choice(len(arr), size=50000, replace=False)
-                arr = arr[idx]
-            return stats.t.fit(arr)
-
-        nu_raw, loc_raw, sc_raw = _fast_t_fit(z_raw)
-        nu_cal, loc_cal, sc_cal = _fast_t_fit(z_cal)
+        nu_raw, loc_raw, sc_raw, cdf_lo_raw, cdf_hi_raw = fit_student_t_ecdf(z_raw, free_bounds=True, return_bounds=True)
+        nu_cal, loc_cal, sc_cal, cdf_lo_cal, cdf_hi_cal = fit_student_t_ecdf(z_cal, free_bounds=True, return_bounds=True)
 
         if loss_type == 'beta_nll':
             # Exact unweighted Gaussian NLL in nats (Seitzer et al., Sec. 4.1)
@@ -317,12 +389,20 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
         row[f'{tag}_nu_raw'] = float(nu_raw)
         row[f'{tag}_loc_raw'] = float(loc_raw)
         row[f'{tag}_sc_raw'] = float(sc_raw)
+        row[f'{tag}_cdf_lo_raw'] = float(cdf_lo_raw)
+        row[f'{tag}_cdf_hi_raw'] = float(cdf_hi_raw)
         row[f'{tag}_nu_cal'] = float(nu_cal)
         row[f'{tag}_loc_cal'] = float(loc_cal)
         row[f'{tag}_sc_cal'] = float(sc_cal)
+        row[f'{tag}_cdf_lo_cal'] = float(cdf_lo_cal)
+        row[f'{tag}_cdf_hi_cal'] = float(cdf_hi_cal)
 
     row['d_nu_cal'] = row.get('tr_nu_cal', np.nan) - row.get('te_nu_cal', np.nan)
     row['d_nu_raw'] = row.get('tr_nu_raw', np.nan) - row.get('te_nu_raw', np.nan)
+    te_nu_cal_v = row.get('te_nu_cal', np.nan)
+    te_nu_raw_v = row.get('te_nu_raw', np.nan)
+    row['rel_d_nu_cal'] = (row['d_nu_cal'] / te_nu_cal_v) if (np.isfinite(te_nu_cal_v) and te_nu_cal_v > 0) else np.nan
+    row['rel_d_nu_raw'] = (row['d_nu_raw'] / te_nu_raw_v) if (np.isfinite(te_nu_raw_v) and te_nu_raw_v > 0) else np.nan
     tr_sc_cal = row.get('tr_sc_cal', np.nan)
     te_sc_cal = row.get('te_sc_cal', np.nan)
     row['ratio_sc_cal'] = (te_sc_cal / tr_sc_cal) if (tr_sc_cal and np.isfinite(tr_sc_cal) and tr_sc_cal != 0) else np.nan
@@ -333,19 +413,22 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
         write_header = not os.path.exists(metrics_csv_path)
         row_df.to_csv(metrics_csv_path, mode='a', header=write_header, index=False, float_format='%.6f')
         if loss_type == 'beta_nll':
-            print(_("  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae={te_mae:.4f}, te_rmse={te_rmse:.4f}, te_nll={te_nll:.4f}, cov68={cov68:.3f}, cov95={cov95:.3f}, d_nu_raw={d_nu_raw:.2f})",
+            rel_key = 'rel_d_nu_cal' if protocol == 'molcalib' else 'rel_d_nu_raw'
+            print(_("  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae={te_mae:.4f}, te_rmse={te_rmse:.4f}, te_nll={te_nll:.4f}, cov68={cov68:.3f}, cov95={cov95:.3f}, {rel_key}={rel_val:.3f})",
                     epoch_i=epoch_i, path=metrics_csv_path,
                     te_mae=row.get('te_mae', float('nan')),
                     te_rmse=row.get('te_rmse', float('nan')),
-                    te_nll=row.get('te_nll_raw', float('nan')),
+                    te_nll=row.get('te_nll_cal' if protocol == 'molcalib' else 'te_nll_raw', float('nan')),
                     cov68=row.get('te_cov68', float('nan')),
                     cov95=row.get('te_cov95', float('nan')),
-                    d_nu_raw=row.get('d_nu_raw', float('nan'))))
+                    rel_key=rel_key,
+                    rel_val=row.get(rel_key, float('nan'))))
         else:
-            print(_("  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae_cal={te_mae_cal:.4f}, d_nu_cal={d_nu_cal:.2f}, ratio_sc_cal={ratio_sc_cal:.2f})",
+            print(_("  [Metrics Ep {epoch_i:04d}] Appended metrics row to: {path} (te_mae_cal={te_mae_cal:.4f}, d_nu_cal={d_nu_cal:.2f}, rel_d_nu_cal={rel_d_nu_cal:.3f}, ratio_sc_cal={ratio_sc_cal:.2f})",
                     epoch_i=epoch_i, path=metrics_csv_path,
                     te_mae_cal=row.get('te_mae_cal', float('nan')),
                     d_nu_cal=row.get('d_nu_cal', float('nan')),
+                    rel_d_nu_cal=row.get('rel_d_nu_cal', float('nan')),
                     ratio_sc_cal=row.get('ratio_sc_cal', float('nan'))))
 
     return row
