@@ -33,6 +33,7 @@ import torch
 
 import graph_conv_many_nuc_util
 import plot_z_score
+import run_provenance
 
 
 def compute_cm_table(df, spect_set="13C", std_reg=0.1, loss_type="beta_nll"):
@@ -331,6 +332,7 @@ if __name__ == "__main__":
     parser.add_argument("--alpha", type=float, default=0.05,
                         help="Significance level alpha (default: 0.05)")
     args = parser.parse_args()
+    run_provenance.print_run_provenance(run_provenance.collect_run_provenance(cli_args=args))
 
     run_cm_analysis(
         state_or_csv_path=args.state,

@@ -17,6 +17,7 @@ import sys
 import time
 
 import pandas as pd
+import run_provenance
 
 
 FOCUSED_GRID = [
@@ -86,6 +87,7 @@ def run_trial(py_exe, nucleus, cv_i, dropout, weight_decay, max_epochs, init_std
         raise RuntimeError(f"Trial failed (exit={ret}) for {nucleus} dropout={dropout} wd={weight_decay}")
 
     row = {
+        "git_commit": run_provenance.get_git_info()["git_commit_tag"],
         "nucleus": nucleus,
         "cv_i": cv_i,
         "dropout": dropout,
@@ -134,6 +136,7 @@ def main():
     parser.add_argument("--out_csv", type=str, default="sweep_reg_results.csv")
     parser.add_argument("--smoke_test", action="store_true")
     args = parser.parse_args()
+    run_provenance.print_run_provenance(run_provenance.collect_run_provenance(cli_args=args))
 
     if args.smoke_test:
         grid = [(0.05, 1e-4)]

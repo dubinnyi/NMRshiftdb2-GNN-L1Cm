@@ -16,6 +16,7 @@ from glob import glob
 import graph_conv_many_nuc_util
 from graph_conv_many_nuc_util import PredModel
 import nets
+import run_provenance
 from i18n import _
 
 
@@ -376,7 +377,8 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
                                      std_reg, protocol, spect_set,
                                      cm_norm="L2", lambda_penalty=0.0,
                                      metrics_csv_path=None,
-                                     loss_type="nolog", beta=0.0):
+                                     loss_type="nolog", beta=0.0,
+                                     git_commit=""):
     """
     Compute comprehensive training monitoring metrics (MAE/RMSE before and after C_m calibration,
     exact Gaussian NLL for beta_nll or pseudo-NLL log_normal_nolog for nolog, C_m penalty,
@@ -399,6 +401,8 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
         'cm_norm': cm_norm,
         'lambda_penalty': float(lambda_penalty),
     }
+    if git_commit:
+        row['git_commit'] = str(git_commit)
 
     for tag, df in [('tr', res_train_df), ('te', res_test_df)]:
         if len(df) == 0:
@@ -573,7 +577,8 @@ def save_csv_and_plot_epoch(net, dl_train_eval, dl_test_eval, tgt_nucs,
                             spect_set, plots_dir=None, use_cuda=True,
                             test_res=None, cm_norm="L2", lambda_penalty=0.0,
                             loss_type="nolog", beta=0.0, save_artifacts=True,
-                            epoch_label=None, append_metrics=True):
+                            epoch_label=None, append_metrics=True,
+                            git_commit=""):
     """
     Called on evaluation epochs (or for the final '.best' model):
     1) Evaluates train and test predictions in memory (reusing test_res if provided);
@@ -631,7 +636,8 @@ def save_csv_and_plot_epoch(net, dl_train_eval, dl_test_eval, tgt_nucs,
         lambda_penalty=lambda_penalty,
         metrics_csv_path=metrics_csv_path,
         loss_type=loss_type,
-        beta=beta
+        beta=beta,
+        git_commit=git_commit,
     )
 
     if save_artifacts:
@@ -898,6 +904,7 @@ if __name__ == "__main__":
     parser.add_argument("--force_recalc", action="store_true",
                         help=_("Force recomputation of predictions from the model even if CSVs exist"))
     args = parser.parse_args()
+    run_provenance.print_run_provenance(run_provenance.collect_run_provenance(cli_args=args))
 
     run_standalone_plot(
         state_or_csv_path=args.state,

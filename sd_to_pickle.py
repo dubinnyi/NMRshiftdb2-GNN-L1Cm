@@ -12,6 +12,7 @@ from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 from tqdm import tqdm
 
+import run_provenance
 from i18n import _
 
 # Silence noisy RDKit SDF/sanitization warnings during bulk streaming
@@ -578,7 +579,7 @@ def merge_existing_pickle(pickle_path, nucleus, max_n, seed, stats, records, see
             continue
 
 
-def split_and_save(records, nucleus, max_n, cv_i, output_dir, train_split, val_split, seed, stats_only=False):
+def split_and_save(records, nucleus, max_n, cv_i, output_dir, train_split, val_split, seed, stats_only=False, build_info=None):
     if not records:
         print(_("No data found for nucleus {nucleus}!", nucleus=nucleus))
         return set(), set(), set(), set()
@@ -624,6 +625,8 @@ def split_and_save(records, nucleus, max_n, cv_i, output_dir, train_split, val_s
         }
         if val_split > 0.0:
             output_dict['val_df'] = pd.DataFrame(val_rows)
+        if build_info is not None:
+            output_dict['build_info'] = build_info
 
         os.makedirs(output_dir, exist_ok=True)
         filename = FILENAME_TEMPLATE.format(nuc=nucleus, max_n=max_n, cv=cv_i)
@@ -729,6 +732,8 @@ def main():
     parser.add_argument("--allow_pandas2", action="store_true",
                         help="Allow writing .pickle under pandas>=2 / numpy>=2 (not recommended for pandas 1.x servers)")
     args = parser.parse_args()
+    build_info = run_provenance.collect_run_provenance(cli_args=args, seed=args.seed)
+    run_provenance.print_run_provenance(build_info)
 
     if not (0.0 < args.train_split < 1.0) or args.val_split < 0.0 or (args.train_split + args.val_split >= 1.0):
         raise ValueError(f"Invalid splits: train_split={args.train_split}, val_split={args.val_split} (must leave >0 for test)")
@@ -766,10 +771,12 @@ def main():
     smis_13c, tr_13c, va_13c, te_13c = split_and_save(
         records_13c, '13C', args.max_n, args.cv_i, args.output_dir,
         args.train_split, args.val_split, args.seed, stats_only=args.stats_only,
+        build_info=build_info,
     )
     smis_1h, tr_1h, va_1h, te_1h = split_and_save(
         records_1h, '1H', args.max_n, args.cv_i, args.output_dir,
         args.train_split, args.val_split, args.seed, stats_only=args.stats_only,
+        build_info=build_info,
     )
 
     print_final_summary(

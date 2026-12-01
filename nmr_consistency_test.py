@@ -45,6 +45,7 @@ import scipy.stats as stats
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import run_provenance
 
 
 # Default Val-calibrated (|z|<=10 trimmed) null parameters from cv_i=6 .best checkpoints
@@ -810,4 +811,5 @@ if __name__ == "__main__":
     parser.add_argument("--out_plot", type=str, default="plots_13C/nmr_consistency_test_cv6.png")
     parser.add_argument("--out_csv", type=str, default="checkpoints_13C/nmr_consistency_test_cv6_results.csv")
     args = parser.parse_args()
+    run_provenance.print_run_provenance(run_provenance.collect_run_provenance(cli_args=args))
     run_database_audit(alpha=args.alpha, out_plot=args.out_plot, out_csv=args.out_csv)

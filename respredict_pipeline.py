@@ -30,6 +30,7 @@ import itertools
 import graph_conv_many_nuc_util
 from graph_conv_many_nuc_util import move
 import plot_z_score
+import run_provenance
 from i18n import _
 
 # === 1. COMMAND-LINE ARGUMENT PARSING ===
@@ -308,6 +309,8 @@ def params():
 @mkdir(CHECKPOINT_DIR)
 @files(params)
 def train(infile, outfile, seed):
+    run_info = run_provenance.collect_run_provenance(cli_args=args, seed=seed, extra={'infile': infile})
+    run_provenance.print_run_provenance(run_info)
     print("infile:", infile)
     np.random.seed(seed)
 
@@ -471,6 +474,7 @@ def train(infile, outfile, seed):
     ES_PATIENCE = 15 if ARCH == 'v2' else 20
 
     # === 3. SEQUENTIAL STAGE EXECUTION ===
+    stage_init_weights = LOAD_WEIGHTS
     for stage_protocol in protocols_to_run:
         opt_params = opt_params_base.copy()
         if args.weight_decay is not None:
@@ -597,7 +601,8 @@ def train(infile, outfile, seed):
 
         # Callback to log epoch metrics every EVAL_EVERY epochs and save CSV/PNG artifacts every PLOT_EVERY epochs
         def eval_and_plot_epoch(epoch_i, net, test_res=None,
-                                _prefix=checkpoint_base_prefix, _stage=stage_protocol):
+                                _prefix=checkpoint_base_prefix, _stage=stage_protocol,
+                                _git_tag=run_info['git_commit_tag']):
             if epoch_i % EVAL_EVERY != 0:
                 return None
             return plot_z_score.save_csv_and_plot_epoch(
@@ -618,11 +623,28 @@ def train(infile, outfile, seed):
                 loss_type=LOSS_TYPE,
                 beta=BETA if LOSS_TYPE == 'beta_nll' else 0.0,
                 save_artifacts=(epoch_i % PLOT_EVERY == 0),
+                git_commit=_git_tag,
             )
 
-        writer = SummaryWriter("{}/{}".format(TENSORBOARD_DIR, STAGE_MODEL_NAME))
+        tb_stage_dir = "{}/{}".format(TENSORBOARD_DIR, STAGE_MODEL_NAME)
+        writer = SummaryWriter(tb_stage_dir)
 
-        metadata = {'dataset_hparams' : dataset_hparams, 
+        stage_run_info = dict(run_info)
+        stage_run_info['stage'] = stage_protocol
+        stage_run_info['init_weights'] = stage_init_weights
+        stage_run_info['model_name'] = STAGE_MODEL_NAME
+
+        try:
+            run_info_text = run_provenance.format_run_provenance(stage_run_info)
+            writer.add_text("run_info", f"```\n{run_info_text}\n```", 0)
+            os.makedirs(tb_stage_dir, exist_ok=True)
+            with open(os.path.join(tb_stage_dir, "run_info.txt"), "w") as f_ri:
+                f_ri.write(run_info_text + "\n")
+        except Exception:
+            pass
+
+        metadata = {'run_info' : stage_run_info,
+                    'dataset_hparams' : dataset_hparams, 
                     'net_name' : net_name,
                     'net_params' : net_params, 
                     'opt_params' : opt_params, 
@@ -666,6 +688,7 @@ def train(infile, outfile, seed):
             torch.save(net, best_model_path)
         print(_("Final weights for stage {stage} saved to:\n  {state_path}\n  {model_path}",
                 stage=stage_protocol, state_path=best_state_path, model_path=best_model_path))
+        stage_init_weights = best_state_path
 
         # Automatically generate prediction CSVs and Z-score / Stats plots for the restored .best model
         if not args.smoke_test:
@@ -708,7 +731,8 @@ def train(infile, outfile, seed):
                 shutil.rmtree(tb_log_dir, ignore_errors=True)
         print(_("[SMOKE TEST] All temporary checkpoints, CSVs, plots, and TensorBoard logs removed.\n"))
 
-    pickle.dump({'net_params' : net_params, 
+    pickle.dump({'run_info' : run_info,
+                 'net_params' : net_params, 
                  'opt_params' : opt_params, 
                  'loss_params' : loss_config}, 
                 open(outfile, 'wb'))
