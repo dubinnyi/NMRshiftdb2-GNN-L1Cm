@@ -6,10 +6,15 @@ original_*
 .ruffus_history.sqlite
 checkpoints_13C/
 checkpoints_1H/
+__checkpoints_1H/
+BEST.1H/
+*.state
+*.model
 plots_13C/
 plots_1H/
 logs.13C/
-logs.1H
+logs.1H/
+__logs.1H/
 *.out
 *.json
 *.meta
