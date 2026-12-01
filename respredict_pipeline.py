@@ -54,6 +54,8 @@ parser.add_argument("--batch_size", type=int, default=None,
                     help=_("Training batch size (default: 32 for v2, 16 for legacy)"))
 parser.add_argument("--no_3d", action="store_true",
                     help=_("Disable 3D spatial features in v2 (ablation: pure 2D + rich chemical + CH2 features)"))
+parser.add_argument("--no_ch2_perm", action="store_true",
+                    help=_("Disable CH2 permutation-invariant minimum-loss matching in v2 (ablation)"))
 parser.add_argument("--dropout", type=float, default=None,
                     help=_("Dropout rate for v2 GNN and readout heads (default: 0.05)"))
 parser.add_argument("--weight_decay", type=float, default=None,
@@ -345,8 +347,11 @@ def train(infile, outfile, seed):
         dataset_hparams = graph_conv_many_nuc_util.DEFAULT_DATA_HPARAMS
         return_idx = False
 
+    CH2_PERM_INV = (ARCH == 'v2') and (not args.no_ch2_perm)
+
     ds_train, ds_val, ds_test, has_val = graph_conv_many_nuc_util.make_datasets_3way(
-        {'filename': infile}, dataset_hparams, min_atoms=MIN_ATOMS, return_idx=return_idx
+        {'filename': infile}, dataset_hparams, min_atoms=MIN_ATOMS,
+        return_idx=return_idx, return_ch2_pairs=CH2_PERM_INV
     )
 
     sample0 = ds_test[0]
@@ -440,7 +445,8 @@ def train(infile, outfile, seed):
                    'mu_scale' : mu_scale, 
                    'std_scale' : std_scale,
                    'cm_norm' : CM_NORM,
-                   'lambda_penalty' : LAMBDA_PENALTY}
+                   'lambda_penalty' : LAMBDA_PENALTY,
+                   'ch2_perm_invariant' : CH2_PERM_INV}
     if LOSS_TYPE == 'beta_nll':
         loss_config['min_var'] = net_params['min_var']
         loss_config['init_var'] = net_params['init_var']
@@ -498,32 +504,36 @@ def train(infile, outfile, seed):
         val_criterion = None
 
         print("\n" + "="*60)
+        ch2_perm_str = "ON" if CH2_PERM_INV else "OFF"
         if stage_protocol == 'molcalib':
             opt_params['lr'] = args.lr if args.lr is not None else 3e-5
             if LOSS_TYPE == 'beta_nll':
                 print(
                     f"=== RUNNING STAGE: MOLCALIB ({net_name}, BETA-NLL, beta={BETA}, norm={CM_NORM}, "
-                    f"lambda={LAMBDA_PENALTY}, lr={opt_params['lr']}, eval_every={EVAL_EVERY}, "
-                    f"{df_thresh_str}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
+                    f"lambda={LAMBDA_PENALTY}, lr={opt_params['lr']}, ch2_perm={ch2_perm_str}, "
+                    f"eval_every={EVAL_EVERY}, {df_thresh_str}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
                 )
                 criterion = nets.BetaNLLCalibrationLoss(
                     beta=BETA,
                     min_var=net_params['min_var'],
                     lambda_penalty=LAMBDA_PENALTY,
                     cm_norm=CM_NORM,
+                    ch2_perm_invariant=CH2_PERM_INV,
                 )
                 val_criterion = nets.BetaNLLCalibrationLoss(
                     beta=0.0,
                     min_var=net_params['min_var'],
                     lambda_penalty=LAMBDA_PENALTY,
                     cm_norm=CM_NORM,
+                    ch2_perm_invariant=CH2_PERM_INV,
                 )
             else:
                 print(f"=== RUNNING STAGE: MOLCALIB (FINE-TUNING, norm={CM_NORM}, lambda={LAMBDA_PENALTY}, lr={opt_params['lr']}, {df_thresh_str}, min_epochs={stage_min_epochs}) ===")
                 criterion = nets.NormUncertainCalibrationLoss(mu_scale_t, std_scale_t,
                                                               std_regularize=loss_config['std_regularize'],
                                                               lambda_penalty=LAMBDA_PENALTY,
-                                                              cm_norm=CM_NORM)
+                                                              cm_norm=CM_NORM,
+                                                              ch2_perm_invariant=CH2_PERM_INV)
 
         else: # warmup
             default_warmup_lr = 5e-4 if ARCH == 'v2' else 1e-4
@@ -539,16 +549,21 @@ def train(infile, outfile, seed):
                     f"init_std={np.sqrt(net_params['init_var']):.4g} ppm, "
                     f"max_std={np.sqrt(net_params['max_var']):.4g} ppm, "
                     f"lr={opt_params['lr']}, wd={opt_params['weight_decay']}, dropout={net_params.get('dropout', 0.0)}, "
-                    f"eval_every={EVAL_EVERY}, plot_every={PLOT_EVERY}, "
+                    f"ch2_perm={ch2_perm_str}, eval_every={EVAL_EVERY}, plot_every={PLOT_EVERY}, "
                     f"{df_thresh_str}, min_te_nu={MIN_TE_NU}, min_epochs={stage_min_epochs}) ==="
                 )
-                criterion = nets.BetaNLLLoss(beta=BETA, min_var=net_params['min_var'])
+                criterion = nets.BetaNLLLoss(
+                    beta=BETA, min_var=net_params['min_var'], ch2_perm_invariant=CH2_PERM_INV
+                )
                 # Evaluate validation & early stopping with exact unweighted Gaussian NLL (beta=0.0)
-                val_criterion = nets.BetaNLLLoss(beta=0.0, min_var=net_params['min_var'])
+                val_criterion = nets.BetaNLLLoss(
+                    beta=0.0, min_var=net_params['min_var'], ch2_perm_invariant=CH2_PERM_INV
+                )
             else:
                 print(f"=== RUNNING STAGE: WARMUP (STANDARD, lr={opt_params['lr']}, {df_thresh_str}, min_epochs={stage_min_epochs}) ===")
                 criterion = nets.NormUncertainLoss(mu_scale_t, std_scale_t,
-                                                   std_regularize=loss_config['std_regularize'])
+                                                   std_regularize=loss_config['std_regularize'],
+                                                   ch2_perm_invariant=CH2_PERM_INV)
             stage_max_epochs = min(MAX_EPOCHS, 300)
 
         if args.smoke_test:

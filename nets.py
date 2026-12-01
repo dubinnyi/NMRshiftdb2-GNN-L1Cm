@@ -730,13 +730,85 @@ class MaskedMSEScaledLoss(nn.Module):
         return self.mseloss(x_masked, y_masked)
 
 
+def align_ch2_targets(mu, var, y, mask, ch2_partner, c_m=None):
+    """
+    Permutation-invariant target alignment for CH2 proton pairs (h1, h2).
+
+    Given an involution `ch2_partner` of shape (B, N) where partner[b, h1] = h2,
+    partner[b, h2] = h1 for each CH2 group and partner[b, i] = i otherwise,
+    independently selects for each active CH2 pair (both protons masked) whether
+    keeping (y_h1, y_h2) or swapping to (y_h2, y_h1) yields strictly lower pair
+    Gaussian NLL (equivalently lower sum of (y - (mu + c_m))^2 / var, since
+    log(var) cancels identically between direct and swapped pairings).
+
+    Returns a detached target tensor `y_aligned` of shape (B, N, D).
+    For non-CH2 atoms, half-masked pairs, or 13C targets (H atoms unmasked),
+    `y_aligned` equals `y` identically.
+    """
+    if ch2_partner is None:
+        return y
+    with torch.no_grad():
+        B, N, D = y.shape
+        partner = ch2_partner.to(device=y.device, dtype=torch.long)  # (B, N)
+        idx_exp = partner.unsqueeze(-1).expand(B, N, D)              # (B, N, D)
+
+        y_swap = torch.gather(y, dim=1, index=idx_exp)
+        mask_swap = torch.gather(mask, dim=1, index=idx_exp)
+
+        arange_n = torch.arange(N, device=y.device, dtype=torch.long).unsqueeze(0)  # (1, N)
+        is_ch2 = (partner != arange_n).unsqueeze(-1)                 # (B, N, 1)
+        both_active = is_ch2 & (mask > 0.5) & (mask_swap > 0.5)      # (B, N, D)
+        if not bool(both_active.any()):
+            return y
+
+        mu_eff = mu if c_m is None else (mu + c_m)
+        inv_var = 1.0 / torch.clamp(var, min=1e-12)
+
+        cost_dir = ((y - mu_eff) ** 2) * inv_var
+        cost_swp = ((y_swap - mu_eff) ** 2) * inv_var
+
+        # Exact pair sums are bitwise identical at h1 and h2 (IEEE-754 float32 addition is commutative)
+        pair_dir = cost_dir + torch.gather(cost_dir, dim=1, index=idx_exp)
+        pair_swp = cost_swp + torch.gather(cost_swp, dim=1, index=idx_exp)
+
+        do_swap = both_active & (pair_swp < pair_dir)
+        return torch.where(do_swap, y_swap, y)
+
+
+def align_ch2_targets_calibrated(mu, var, y, mask, ch2_partner, n_iters=2):
+    """
+    Joint alternating minimization over per-molecule calibration offset C_m and
+    CH2 pair permutations to minimize sum_i w_i * (y_pi(i) - mu_i - C_m)^2.
+    Because each step monotonically decreases the finite objective, convergence
+    is guaranteed (typically in 1 iteration).
+    """
+    if ch2_partner is None:
+        return y
+    with torch.no_grad():
+        var_c = torch.clamp(var, min=1e-12)
+        w = (1.0 / var_c) * mask
+        raw_sum_w = w.sum(dim=1, keepdim=True)
+        active_mols = (raw_sum_w > 0).float()
+        sum_w = torch.clamp(raw_sum_w, min=1e-8)
+
+        y_cur = y
+        for _ in range(max(1, int(n_iters))):
+            c_m = (((y_cur - mu) * w).sum(dim=1, keepdim=True) / sum_w) * active_mols
+            y_next = align_ch2_targets(mu, var_c, y, mask, ch2_partner, c_m=c_m)
+            if torch.equal(y_next, y_cur):
+                break
+            y_cur = y_next
+        return y_cur
+
+
 class NormUncertainLoss(nn.Module):
     def __init__(self, 
                  mu_scale = torch.Tensor([1.0]), 
                  std_scale = torch.Tensor([1.0]), 
                  use_std_term = True, 
                  use_log1p=False, std_regularize=0.0, 
-                 std_pow = 2.0):
+                 std_pow = 2.0,
+                 ch2_perm_invariant=False):
         super(NormUncertainLoss, self).__init__()
         self.use_std_term = use_std_term
         self.use_log1p = use_log1p
@@ -744,8 +816,9 @@ class NormUncertainLoss(nn.Module):
         self.std_pow = std_pow
         self.mu_scale = mu_scale
         self.std_scale = std_scale
+        self.ch2_perm_invariant = bool(ch2_perm_invariant)
 
-    def __call__(self, pred, y,  mask):
+    def __call__(self, pred, y, mask, ch2_partner=None):
         # Force FP32 precision for numerical stability under AMP autocast
         mu = pred['mu'].float() 
         std = pred['std'].float()
@@ -761,6 +834,9 @@ class NormUncertainLoss(nn.Module):
         y_scaled = y / self.mu_scale
         mu_scaled = mu / self.mu_scale
         std_scaled = std / self.std_scale 
+
+        if self.ch2_perm_invariant and ch2_partner is not None:
+            y_scaled = align_ch2_targets(mu_scaled, std_scaled ** 2, y_scaled, mask, ch2_partner)
 
         y_scaled_masked = y_scaled[mask>0].reshape(-1, 1)
         mu_scaled_masked = mu_scaled[mask>0].reshape(-1, 1)
@@ -780,15 +856,17 @@ class NormUncertainCalibrationLoss(nn.Module):
                  std_scale = torch.Tensor([1.0]), 
                  std_regularize=0.0,
                  lambda_penalty=1.0,
-                 cm_norm="L2"):
+                 cm_norm="L2",
+                 ch2_perm_invariant=False):
         super(NormUncertainCalibrationLoss, self).__init__()
         self.mu_scale = mu_scale
         self.std_scale = std_scale
         self.std_regularize = std_regularize
         self.lambda_penalty = lambda_penalty
         self.cm_norm = cm_norm.upper()
+        self.ch2_perm_invariant = bool(ch2_perm_invariant)
 
-    def forward(self, pred, y, mask):
+    def forward(self, pred, y, mask, ch2_partner=None):
         # Force FP32 precision for numerical stability under AMP autocast
         mu  = pred['mu'].float() 
         std = pred['std'].float()
@@ -805,6 +883,9 @@ class NormUncertainCalibrationLoss(nn.Module):
         std_scaled = std / std_scale
 
         variance = std_scaled ** 2
+        if self.ch2_perm_invariant and ch2_partner is not None:
+            y_scaled = align_ch2_targets_calibrated(mu_scaled, variance, y_scaled, mask, ch2_partner)
+
         # Detach variance in inverse-variance weights w so the network does not inflate std to reduce c_m penalty
         w = mask / variance.detach()
         delta = y_scaled - mu_scaled
@@ -848,6 +929,9 @@ class BetaNLLLoss(nn.Module):
 
     Supports both single-head models ({'mu', 'var'}) and multi-head bootstrap ensembles
     ({'head_mu', 'head_var', 'head_mask', 'is_training'}):
+      - When `ch2_perm_invariant=True` and `ch2_partner` is supplied, selects the
+        minimum-NLL assignment per CH2 proton pair using the ensemble (mu, var) so
+        all bootstrap heads receive consistent stereochemical targets.
       - During training with multi-head outputs, computes beta-NLL independently on each
         bootstrap-selected head (preventing head co-adaptation while preserving unbiased
         aleatoric variance per head and epistemic diversity across heads).
@@ -856,13 +940,30 @@ class BetaNLLLoss(nn.Module):
 
     Returns a 3-tuple (train_loss, true_unweighted_nll, zero_penalty) compatible with run_epoch.
     """
-    def __init__(self, beta=0.5, min_var=1e-4, include_const=True):
+    def __init__(self, beta=0.5, min_var=1e-4, include_const=True, ch2_perm_invariant=True):
         super(BetaNLLLoss, self).__init__()
         if not (0.0 <= float(beta) <= 1.0):
             raise ValueError(f"beta must be in [0.0, 1.0], got {beta}")
         self.beta = float(beta)
         self.min_var = float(min_var)
         self.include_const = bool(include_const)
+        self.ch2_perm_invariant = bool(ch2_perm_invariant)
+
+    @staticmethod
+    def _extract_ensemble_mu_var(pred):
+        if 'mu' in pred:
+            mu_ens = pred['mu'].float()
+        else:
+            mu_ens = pred['head_mu'].float().mean(dim=0)
+        if 'var' in pred:
+            var_ens = pred['var'].float()
+        elif 'std' in pred:
+            var_ens = pred['std'].float() ** 2
+        else:
+            h_mu = pred['head_mu'].float()
+            h_var = pred['head_var'].float()
+            var_ens = h_var.mean(dim=0) + ((h_mu - mu_ens.unsqueeze(0)) ** 2).mean(dim=0)
+        return mu_ens, var_ens
 
     def _compute_loss(self, mu, var, y, eff_mask):
         var = torch.clamp(var, min=self.min_var)
@@ -880,42 +981,50 @@ class BetaNLLLoss(nn.Module):
             train_loss = true_nll
         return train_loss, true_nll
 
-    def forward(self, pred, y, mask):
+    def forward(self, pred, y, mask, ch2_partner=None):
         # Force FP32 precision for numerical stability under AMP autocast
         y = y.float()
         mask = mask.float()
+        mu_ens, var_ens = self._extract_ensemble_mu_var(pred)
+
+        if self.ch2_perm_invariant and ch2_partner is not None:
+            y_aligned = align_ch2_targets(
+                mu_ens, torch.clamp(var_ens, min=self.min_var), y, mask, ch2_partner
+            )
+        else:
+            y_aligned = y
 
         if pred.get('is_training', False) and ('head_mu' in pred) and ('head_var' in pred):
             head_mu = pred['head_mu'].float()       # (K, B, N, D)
             head_var = pred['head_var'].float()     # (K, B, N, D)
             head_mask = pred['head_mask'].float()   # (K, B)
             eff_mask = mask.unsqueeze(0) * head_mask[:, :, None, None]
-            train_loss, true_nll = self._compute_loss(head_mu, head_var, y.unsqueeze(0), eff_mask)
+            train_loss, true_nll = self._compute_loss(head_mu, head_var, y_aligned.unsqueeze(0), eff_mask)
             zero_pen = torch.zeros((), device=head_mu.device, dtype=head_mu.dtype)
             return train_loss, true_nll, zero_pen
 
-        mu = pred['mu'].float()
-        if 'var' in pred:
-            var = pred['var'].float()
-        else:
-            var = pred['std'].float() ** 2
-
-        train_loss, true_nll = self._compute_loss(mu, var, y, mask)
-        zero_pen = torch.zeros((), device=mu.device, dtype=mu.dtype)
+        train_loss, true_nll = self._compute_loss(mu_ens, var_ens, y_aligned, mask)
+        zero_pen = torch.zeros((), device=mu_ens.device, dtype=mu_ens.dtype)
         return train_loss, true_nll, zero_pen
 
 
 class BetaNLLCalibrationLoss(BetaNLLLoss):
     """
     MolCalib stage loss for beta-NLL / NMRResPredictV2:
-      1) Computes inverse-variance weighted per-molecule shift c_m (in ppm, with gradients wrt mu):
-             c_m = sum_i(w_i * (y_i - mu_i)) / sum_i(w_i),   w_i = 1 / sg[var_i]
-      2) Evaluates heteroscedastic beta-NLL on calibrated shifts mu_cal = mu + sg[c_m]
-      3) Adds physical-unit regularization lambda_penalty * mean(|c_m|) [L1] or mean(c_m^2) [L2].
+      1) When `ch2_perm_invariant=True` and `ch2_partner` is supplied, jointly aligns
+         CH2 proton pairs and per-molecule offset C_m on the ensemble (mu, var);
+      2) Computes inverse-variance weighted per-molecule shift c_m (in ppm, with gradients wrt mu):
+             c_m = sum_i(w_i * (y_aligned_i - mu_i)) / sum_i(w_i),   w_i = 1 / sg[var_i]
+      3) Evaluates heteroscedastic beta-NLL on calibrated shifts mu_cal = mu + sg[c_m]
+      4) Adds physical-unit regularization lambda_penalty * mean(|c_m|) [L1] or mean(c_m^2) [L2].
     Supports both single-head and multi-head bootstrap ensembles.
     """
-    def __init__(self, beta=0.5, min_var=1e-4, lambda_penalty=1.0, cm_norm="L2", include_const=True):
-        super(BetaNLLCalibrationLoss, self).__init__(beta=beta, min_var=min_var, include_const=include_const)
+    def __init__(self, beta=0.5, min_var=1e-4, lambda_penalty=1.0, cm_norm="L2",
+                 include_const=True, ch2_perm_invariant=True):
+        super(BetaNLLCalibrationLoss, self).__init__(
+            beta=beta, min_var=min_var, include_const=include_const,
+            ch2_perm_invariant=ch2_perm_invariant,
+        )
         self.lambda_penalty = float(lambda_penalty)
         self.cm_norm = str(cm_norm).upper()
 
@@ -939,20 +1048,26 @@ class BetaNLLCalibrationLoss(BetaNLLLoss):
         total_loss = train_nll + self.lambda_penalty * c_m_penalty
         return total_loss, true_nll, c_m_penalty
 
-    def forward(self, pred, y, mask):
+    def forward(self, pred, y, mask, ch2_partner=None):
         y = y.float()
         mask = mask.float()
+        mu_ens, var_ens = self._extract_ensemble_mu_var(pred)
+
+        if self.ch2_perm_invariant and ch2_partner is not None:
+            y_aligned = align_ch2_targets_calibrated(
+                mu_ens, torch.clamp(var_ens, min=self.min_var), y, mask, ch2_partner
+            )
+        else:
+            y_aligned = y
 
         if pred.get('is_training', False) and ('head_mu' in pred) and ('head_var' in pred):
             head_mu = pred['head_mu'].float()
             head_var = pred['head_var'].float()
             head_mask = pred['head_mask'].float()
             eff_mask = mask.unsqueeze(0) * head_mask[:, :, None, None]
-            return self._compute_calib_loss(head_mu, head_var, y.unsqueeze(0), eff_mask)
+            return self._compute_calib_loss(head_mu, head_var, y_aligned.unsqueeze(0), eff_mask)
 
-        mu = pred['mu'].float()
-        var = pred['var'].float() if 'var' in pred else (pred['std'].float() ** 2)
-        return self._compute_calib_loss(mu, var, y, mask)
+        return self._compute_calib_loss(mu_ens, var_ens, y_aligned, mask)
 
 
 # ==============================================================================
@@ -1022,9 +1137,9 @@ class PolyGraphSpatialLayer(nn.Module):
     Single message-passing block combining:
       1) Topological polynomial GNN terms: G^1 (1-hop), G^2 (2-hop), diag(G^3) (3-cycles)
          aggregated across bond channels via goodmax (Williams & Jonas 2023);
-      2) Explicit G^0 self-feature update (self_lin(x)) so leaf-node identity features
-         (such as CH2 proton differentiation flags) interact non-linearly with incoming
-         neighborhood context at every layer even in pure 2D (--no_3d);
+      2) Explicit G^0 self-feature update (self_lin(x)) so leaf-node features
+         (such as 3D local environment and CH2 context) interact non-linearly with incoming
+         neighborhood context at every layer;
       3) Optional lightweight 3D SE(3)-invariant spatial RBF + 1/r^3 message passing
          to capture stereochemistry, through-space ring currents, and CH2 diastereotopicity;
       4) ReLU + LayerNorm + residual connection.

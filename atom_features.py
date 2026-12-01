@@ -182,19 +182,44 @@ def _compute_3d_atom_env(mol, atomic_nos, coords, element_list):
     return out
 
 
-def _compute_ch2_features(mol):
+def get_ch2_partner_indices(mol, max_n=None):
     """
-    Compute 5 per-atom features specifically designed to break 2D permutation symmetry
-    for CH2 protons and indicate diastereotopic context:
-      0: is_ch2_h_first  - 1.0 for the first H (smaller RDKit atom_idx) of a CH2 group
-      1: is_ch2_h_second - 1.0 for the second H (larger RDKit atom_idx) of a CH2 group
-      2: is_ch2_in_ring  - 1.0 for either H of a cyclic CH2 group
-      3: ch2_near_chiral - 1.0 for either H of a CH2 group in a molecule with >=1 chiral center
-      4: ch2_heavy_asym  - 1.0 if the two non-H neighbors of the CH2 carbon are topologically distinct
-    All 5 features are 0.0 for non-CH2 atoms (preserving CH3/CH/C symmetry).
+    Return an involution index array `partner` of shape (size,) with dtype int64,
+    where `partner[i] == i` for non-CH2 atoms and `partner[h1] = h2`, `partner[h2] = h1`
+    for every CH2 carbon (atomic_num == 6) bonded to exactly 2 explicit hydrogens.
+    """
+    n_atoms = mol.GetNumAtoms()
+    size = int(max_n) if max_n is not None else n_atoms
+    partner = np.arange(size, dtype=np.int64)
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() != 6:
+            continue
+        h_idxs = sorted(nb.GetIdx() for nb in atom.GetNeighbors() if nb.GetAtomicNum() == 1)
+        if len(h_idxs) != 2:
+            continue
+        h1, h2 = h_idxs[0], h_idxs[1]
+        if h1 < size and h2 < size:
+            partner[h1] = h2
+            partner[h2] = h1
+    return partner
+
+
+def _compute_ch2_features(mol, include_order=False):
+    """
+    Compute per-atom CH2 diastereotopic context features:
+      - When `include_order=False` (default, permutation-symmetric): 3 features per atom:
+          0: is_ch2_in_ring  - 1.0 for either H of a cyclic CH2 group
+          1: ch2_near_chiral - 1.0 for either H of a CH2 group in a molecule with >=1 chiral center
+          2: ch2_heavy_asym  - 1.0 if the two non-H neighbors of the CH2 carbon are topologically distinct
+        Both protons of every CH2 group receive identical 2D context features so that
+        only physical 3D geometry differentiates them (paired with permutation-invariant CH2 loss).
+      - When `include_order=True` (legacy backward compatibility for loading pre-PIL checkpoints):
+        prepends [is_ch2_h_first, is_ch2_h_second] for 5 features total.
+    All features are 0.0 for non-CH2 atoms (preserving CH3/CH/C symmetry).
     """
     atom_n = mol.GetNumAtoms()
-    out = np.zeros((atom_n, 5), dtype=np.float32)
+    feat_dim = 5 if include_order else 3
+    out = np.zeros((atom_n, feat_dim), dtype=np.float32)
 
     has_chiral_center = any(
         a.GetChiralTag() != Chem.rdchem.ChiralType.CHI_UNSPECIFIED
@@ -222,8 +247,12 @@ def _compute_ch2_features(mol):
             asym_flag = 0.0
 
         h1, h2 = h_idxs[0], h_idxs[1]
-        out[h1] = [1.0, 0.0, in_ring, chiral_flag, asym_flag]
-        out[h2] = [0.0, 1.0, in_ring, chiral_flag, asym_flag]
+        if include_order:
+            out[h1] = [1.0, 0.0, in_ring, chiral_flag, asym_flag]
+            out[h2] = [0.0, 1.0, in_ring, chiral_flag, asym_flag]
+        else:
+            out[h1] = [in_ring, chiral_flag, asym_flag]
+            out[h2] = [in_ring, chiral_flag, asym_flag]
 
     return out
 
@@ -243,6 +272,7 @@ def feat_tensor_atom(mol,
                      assign_stereo=False,
                      extra_topo=False,
                      geom_3d_atom=False,
+                     ch2_context_feat=False,
                      ch2_order_feat=False,
                      conf_idx = 0):
 
@@ -290,7 +320,12 @@ def feat_tensor_atom(mol,
         elem_list = feat_atomicno_onehot if feat_atomicno_onehot is not None else [1, 6, 7, 8, 9, 15, 16, 17]
         geom_3d_arr = _compute_3d_atom_env(mol, atomic_nos, coords, elem_list)
 
-    ch2_arr = _compute_ch2_features(mol) if ch2_order_feat else None
+    if ch2_order_feat:
+        ch2_arr = _compute_ch2_features(mol, include_order=True)
+    elif ch2_context_feat:
+        ch2_arr = _compute_ch2_features(mol, include_order=False)
+    else:
+        ch2_arr = None
 
     atom_features = []
       

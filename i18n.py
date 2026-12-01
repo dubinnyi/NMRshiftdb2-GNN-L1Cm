@@ -47,6 +47,8 @@ RU_MESSAGES = {
         "Размер батча обучения (по умолчанию: 32 для v2, 16 для legacy)",
     "Disable 3D spatial features in v2 (ablation: pure 2D + rich chemical + CH2 features)":
         "Отключить 3D-пространственные признаки в v2 (абляция: чистый 2D + расширенные химические + CH2 признаки)",
+    "Disable CH2 permutation-invariant minimum-loss matching in v2 (ablation)":
+        "Отключить перестановочно-инвариантный выбор минимума по парам CH2 в v2 (абляция)",
     "Dropout rate for v2 GNN and readout heads (default: 0.05)":
         "Коэффициент dropout для слоев GNN и голов v2 (по умолчанию: 0.05)",
     "Adam weight decay (L2 regularization) (default: v2=1e-4, legacy=1e-6)":

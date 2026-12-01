@@ -44,7 +44,8 @@ def compute_cm_table(df, spect_set="13C", std_reg=0.1, loss_type="beta_nll"):
         std_real = (df["pred_std"].astype(np.float64) + float(std_reg)) * (mu_scale / std_scale)
 
     std_real = np.maximum(std_real, 1e-8)
-    df["delta"] = df["value"].astype(np.float64) - df["pred_mu"].astype(np.float64)
+    y_aligned = plot_z_score.align_ch2_df_values(df, std_real.values, apply_cm=True)
+    df["delta"] = y_aligned - df["pred_mu"].astype(np.float64)
     df["sigma"] = std_real
     df["w"] = 1.0 / (df["sigma"] ** 2)
     df["wd"] = df["w"] * df["delta"]
@@ -227,8 +228,10 @@ def run_cm_analysis(state_or_csv_path, meta_path="", infile_override="",
 
         print(f"Reading source dataset: {infile}")
         is_v2 = (meta.get("net_name") == "NMRResPredictV2")
+        ch2_perm_inv = bool(meta.get("loss_params", {}).get("ch2_perm_invariant", False))
         ds_train, ds_test = graph_conv_many_nuc_util.make_datasets(
-            {"filename": infile}, meta["dataset_hparams"], min_atoms=5, return_idx=is_v2
+            {"filename": infile}, meta["dataset_hparams"], min_atoms=5,
+            return_idx=is_v2, return_ch2_pairs=ch2_perm_inv
         )
         dl_train_eval = torch.utils.data.DataLoader(ds_train, batch_size=64, shuffle=False, num_workers=4)
         dl_test_eval = torch.utils.data.DataLoader(ds_test, batch_size=64, shuffle=False, num_workers=4)

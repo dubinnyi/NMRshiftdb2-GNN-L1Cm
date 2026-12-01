@@ -70,7 +70,7 @@ DEFAULT_DATA_HPARAMS = {'feat_vect_args' : default_feat_vect_args,
 # - Maximum chemical/topological/electronic atom features (MMFF94, Gasteiger, Pauling EN,
 #   radii, 3D chirality, conjugation, H-neighbor count, ring sizes 3-8)
 # - SE(3)-invariant 3D through-space 1/r^3 local environment descriptors
-# - Explicit CH2 proton differentiation features (first/second H order, ring/chiral/asym context)
+# - Permutation-symmetric CH2 diastereotopic context features (ring/chiral/asym, no order flags)
 # - 5 topological adjacency channels (any bond + single/aromatic/double/triple, matching Williams 2023)
 # - 6 SE(3)-invariant pairwise 3D spatial kernels (5 Gaussian RBF distance shells + 1/r^3)
 full_feat_vect_args = dict(
@@ -94,7 +94,7 @@ full_feat_vect_args = dict(
     assign_stereo=True,
     extra_topo=True,
     geom_3d_atom=True,
-    ch2_order_feat=True,
+    ch2_context_feat=True,
 )
 
 full_feat_mat_args = dict(
@@ -125,7 +125,7 @@ def dict_combine(d1, d2):
     return d1
 
 
-def make_datasets(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=False):
+def make_datasets(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=False, return_ch2_pairs=False):
     d = pickle.load(open(exp_config['filename'], 'rb'))
     train_df = d['train_df']
     test_df = d['test_df'] 
@@ -150,13 +150,14 @@ def make_datasets(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=F
                                             hparams['feat_vect_args'], 
                                             hparams['feat_mat_args'], 
                                             hparams['adj_args'],
-                                            return_idx=return_idx)        
+                                            return_idx=return_idx,
+                                            return_ch2_pairs=return_ch2_pairs)        
         datasets[phase] = ds
 
     return datasets['train'], datasets['test']
 
 
-def make_datasets_3way(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=False):
+def make_datasets_3way(exp_config, hparams, train_sample=0, min_atoms=0, return_idx=False, return_ch2_pairs=False):
     """
     Backward-compatible 3-way dataset loader.
     If `val_df` exists in the .pickle, returns (ds_train, ds_val, ds_test, True).
@@ -185,6 +186,7 @@ def make_datasets_3way(exp_config, hparams, train_sample=0, min_atoms=0, return_
             df.rdmol.tolist(), df.value.tolist(), MAX_N, len(tgt_nucs),
             hparams['feat_vect_args'], hparams['feat_mat_args'], hparams['adj_args'],
             return_idx=return_idx,
+            return_ch2_pairs=return_ch2_pairs,
         )
 
     ds_train = _build(train_df)
@@ -250,11 +252,15 @@ def run_epoch(net, optimizer, criterion, dl,
     accepts_spatial_and_idx = getattr(net_inner, 'accepts_spatial_and_idx', False)
 
     for i_batch, batch in iterator:
-        if len(batch) == 6:
+        if len(batch) == 7:
+            adj, vect_feat, mat_feat, vals, mask, mol_idx, ch2_partner = batch
+        elif len(batch) == 6:
             adj, vect_feat, mat_feat, vals, mask, mol_idx = batch
+            ch2_partner = None
         else:
             adj, vect_feat, mat_feat, vals, mask = batch
             mol_idx = None
+            ch2_partner = None
 
         t1 = time.time()
         if print_shapes:
@@ -269,6 +275,7 @@ def run_epoch(net, optimizer, criterion, dl,
         mat_feat_t = move(mat_feat, USE_CUDA) if accepts_spatial_and_idx else None
         mask_t = move(mask, USE_CUDA)
         vals_t = move(vals, USE_CUDA)
+        ch2_partner_t = move(ch2_partner, USE_CUDA) if ch2_partner is not None else None
 
         with torch.amp.autocast('cuda', enabled=USE_CUDA, dtype=amp_dtype):
             if accepts_spatial_and_idx:
@@ -286,6 +293,8 @@ def run_epoch(net, optimizer, criterion, dl,
                     accum_pred_val['res'] = res.float().cpu().detach().numpy()
                 accum_pred_val['mask'] = mask.float().cpu().detach().numpy()
                 accum_pred_val['truth'] = vals.float().cpu().detach().numpy()
+                if ch2_partner is not None:
+                    accum_pred_val['ch2_partner'] = ch2_partner.cpu().detach().numpy()
 
                 accum_pred.append(accum_pred_val)
 
@@ -294,7 +303,10 @@ def run_epoch(net, optimizer, criterion, dl,
                 nll = None
                 penalty = None
             else:
-                loss_out = criterion(res, vals_t, mask_t)
+                if ch2_partner_t is not None and getattr(criterion, 'ch2_perm_invariant', False):
+                    loss_out = criterion(res, vals_t, mask_t, ch2_partner=ch2_partner_t)
+                else:
+                    loss_out = criterion(res, vals_t, mask_t)
                 if isinstance(loss_out, tuple):
                     loss, nll, penalty = loss_out
                 else:
@@ -553,12 +565,14 @@ class PredModel(object):
         feat_vect_args = dataset_hparams['feat_vect_args']
         feat_mat_args = dataset_hparams['feat_mat_args']
         adj_args = dataset_hparams['adj_args']
+        ch2_perm_inv = bool(self.meta.get('loss_params', {}).get('ch2_perm_invariant', False))
 
         ds = netdataio.MoleculeDatasetMulti(rdmols, values, 
                                             MAX_N, len(self.meta['tgt_nucs']), feat_vect_args, 
                                             feat_mat_args, adj_args,  
                                             combine_mat_vect=COMBINE_MAT_VECT,
-                                            return_idx=is_v2)   
+                                            return_idx=is_v2,
+                                            return_ch2_pairs=ch2_perm_inv)   
         dl = torch.utils.data.DataLoader(ds, batch_size=BATCH_SIZE, shuffle=False)
 
         results_df = []
@@ -569,6 +583,7 @@ class PredModel(object):
                         progress_bar=prog_bar)
         
         extra_pred_keys = [k for k in ('pred_std_alea', 'pred_std_epi') if k in res]
+        pred_ch2_partner = res.get('pred_ch2_partner', None)
         for rd_mol_i, (rdmol, true_val) in enumerate(zip(rdmols, values)):
             for nuc_i, nuc in enumerate(self.meta['tgt_nucs']):
                 true_nuc_spect = true_val[nuc_i]
@@ -581,6 +596,8 @@ class PredModel(object):
                     atom_res['atom_idx'] = atom_idx
                     atom_res['m_pos'] = rd_mol_i
                     atom_res['value'] = true_shift
+                    if pred_ch2_partner is not None:
+                        atom_res['ch2_partner'] = int(pred_ch2_partner[rd_mol_i, atom_idx])
                     
                     results_df.append(atom_res)
                         
@@ -611,16 +628,71 @@ def create_validate_func(tgt_nucs):
         return res
     return val_func
 
+def align_ch2_array_np(mu, std, truth, mask, ch2_partner, calibrate_cm=False, n_iters=2):
+    """
+    Vectorized NumPy equivalent of `nets.align_ch2_targets` / `align_ch2_targets_calibrated`
+    for 3D prediction arrays of shape (M, N, D) and CH2 partner involution (M, N).
+    """
+    if ch2_partner is None or len(mu) == 0:
+        return truth
+    M, N, D = truth.shape
+    partner = np.asarray(ch2_partner, dtype=np.int64)
+    row_idx = np.arange(M, dtype=np.int64)[:, None]
+    atom_arange = np.arange(N, dtype=np.int64)[None, :]
+
+    y = np.asarray(truth, dtype=np.float64)
+    m_mu = np.asarray(mu, dtype=np.float64)
+    sig = np.maximum(np.asarray(std, dtype=np.float64), 1e-12)
+    inv_var = 1.0 / (sig * sig)
+    msk = (np.asarray(mask, dtype=np.float64) > 0.5)
+
+    y_swap = y[row_idx, partner, :]
+    msk_swap = msk[row_idx, partner, :]
+    is_ch2 = (partner != atom_arange)[:, :, None]
+    both_active = is_ch2 & msk & msk_swap
+    if not np.any(both_active):
+        return truth
+
+    if not calibrate_cm:
+        cost_dir = ((y - m_mu) ** 2) * inv_var
+        cost_swp = ((y_swap - m_mu) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[row_idx, partner, :]
+        pair_swp = cost_swp + cost_swp[row_idx, partner, :]
+        do_swap = both_active & (pair_swp < pair_dir)
+        return np.where(do_swap, y_swap, y)
+
+    w = inv_var * msk.astype(np.float64)
+    sum_w = np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+    active_m = (w.sum(axis=1, keepdims=True) > 0).astype(np.float64)
+    y_cur = y.copy()
+    for _ in range(max(1, int(n_iters))):
+        cm = (((y_cur - m_mu) * w).sum(axis=1, keepdims=True) / sum_w) * active_m
+        mu_eff = m_mu + cm
+        cost_dir = ((y - mu_eff) ** 2) * inv_var
+        cost_swp = ((y_swap - mu_eff) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[row_idx, partner, :]
+        pair_swp = cost_swp + cost_swp[row_idx, partner, :]
+        do_swap = both_active & (pair_swp < pair_dir)
+        y_next = np.where(do_swap, y_swap, y)
+        if np.array_equal(y_next, y_cur):
+            break
+        y_cur = y_next
+    return y_cur
+
+
 def create_uncertain_validate_func(tgt_nucs):
     def val_func(res): 
         mu = res['pred_mu']
         std = res['pred_std'] 
         mask = res['pred_mask']
         truth = res['pred_truth']
+        ch2_partner = res.get('pred_ch2_partner', None)
+        truth_raw = align_ch2_array_np(mu, std, truth, mask, ch2_partner, calibrate_cm=False)
+        truth_cal = align_ch2_array_np(mu, std, truth, mask, ch2_partner, calibrate_cm=True)
         val_res = {}
         for ni, n in enumerate(tgt_nucs):
             # 1. Global mean absolute error (MAE)
-            delta = (mu[:, :, ni] - truth[:, :, ni])[mask[:, :, ni] > 0].flatten()
+            delta = (mu[:, :, ni] - truth_raw[:, :, ni])[mask[:, :, ni] > 0].flatten()
             mae_global = np.mean(np.abs(delta))
             
             # 2. Per-molecule pattern error (MAE_pattern) after subtracting each molecule's median shift
@@ -628,7 +700,7 @@ def create_uncertain_validate_func(tgt_nucs):
             for m_idx in range(mu.shape[0]):
                 m_mask = mask[m_idx, :, ni] > 0
                 if np.sum(m_mask) > 0:
-                    m_delta = truth[m_idx, m_mask, ni] - mu[m_idx, m_mask, ni]
+                    m_delta = truth_cal[m_idx, m_mask, ni] - mu[m_idx, m_mask, ni]
                     # Optimal constant shift minimizing L1 error for a molecule is the median residual
                     m_shift = np.median(m_delta)
                     m_pattern_delta = m_delta - m_shift

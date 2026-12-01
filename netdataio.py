@@ -109,6 +109,7 @@ class MoleculeDatasetMulti(torch.utils.data.Dataset):
                  feat_edge_args = {}, 
                  adj_args = {}, combine_mat_vect = None,
                  return_idx = False,
+                 return_ch2_pairs = False,
         ):
         self.mols = mols
         self.pred_vals = pred_vals
@@ -122,6 +123,7 @@ class MoleculeDatasetMulti(torch.utils.data.Dataset):
         #self.mask_zeroout_prob = mask_zeroout_prob
         self.PRED_N = PRED_N
         self.return_idx = return_idx
+        self.return_ch2_pairs = return_ch2_pairs
 
     def __len__(self):
         return len(self.mols)
@@ -189,7 +191,10 @@ class MoleculeDatasetMulti(torch.utils.data.Dataset):
                 mask[int(k), pn] = 1.0
                 vals[int(k), pn] = v
 
-        if self.return_idx:
+        if self.return_ch2_pairs:
+            ch2_partner = atom_features.get_ch2_partner_indices(mol, max_n=self.MAX_N)
+            v = (adj, vect_feat, mat_feat, vals, mask, idx, ch2_partner)
+        elif self.return_idx:
             v = (adj, vect_feat, mat_feat, vals, mask, idx)
         else:
             v = (adj, vect_feat, mat_feat, 

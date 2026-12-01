@@ -23,7 +23,7 @@ def epoch_res_to_df(res, tgt_nucs):
     """
     Fast vectorized conversion of `run_epoch(..., return_pred=True)` dictionary output
     into a DataFrame matching `PredModel.pred` format (columns: pred_mu, pred_std,
-    nuc_i, nuc, atom_idx, m_pos, value).
+    nuc_i, nuc, atom_idx, m_pos, value, and optional pred_std_alea/epi, ch2_partner).
     """
     pred_mu = res['pred_mu']
     pred_std = res['pred_std']
@@ -31,6 +31,7 @@ def epoch_res_to_df(res, tgt_nucs):
     pred_truth = res['pred_truth']
     pred_std_alea = res.get('pred_std_alea', None)
     pred_std_epi = res.get('pred_std_epi', None)
+    pred_ch2_partner = res.get('pred_ch2_partner', None)
 
     dfs = []
     for nuc_i, nuc in enumerate(tgt_nucs):
@@ -48,11 +49,96 @@ def epoch_res_to_df(res, tgt_nucs):
             cols['pred_std_alea'] = pred_std_alea[m_pos_idx, atom_idx, nuc_i].astype(np.float64)
         if pred_std_epi is not None:
             cols['pred_std_epi'] = pred_std_epi[m_pos_idx, atom_idx, nuc_i].astype(np.float64)
+        if pred_ch2_partner is not None:
+            cols['ch2_partner'] = pred_ch2_partner[m_pos_idx, atom_idx].astype(np.int64)
         dfs.append(pd.DataFrame(cols))
 
     if len(dfs) == 0:
         return pd.DataFrame(columns=['pred_mu', 'pred_std', 'nuc_i', 'nuc', 'atom_idx', 'm_pos', 'value'])
     return pd.concat(dfs, ignore_index=True)
+
+
+def align_ch2_df_values(df, std_real, apply_cm=False, group_cols=('m_pos',), n_iters=2):
+    """
+    Vectorized CH2 permutation-invariant target alignment on a flat prediction DataFrame
+    (matching `nets.align_ch2_targets` / `align_ch2_targets_calibrated` exactly).
+
+    Requires a `ch2_partner` column containing each atom's CH2 partner `atom_idx`
+    (or `atom_idx` itself for non-CH2 atoms). If absent, or if no active CH2 pairs
+    exist (e.g., 13C or legacy CSVs), returns `df['value']` unchanged.
+    """
+    y = df['value'].to_numpy(dtype=np.float64)
+    n = len(y)
+    if n == 0 or 'ch2_partner' not in df.columns or 'atom_idx' not in df.columns:
+        return y
+
+    atom_idx = df['atom_idx'].to_numpy(dtype=np.int64)
+    partner_atom = df['ch2_partner'].to_numpy(dtype=np.int64)
+    if np.all(partner_atom == atom_idx):
+        return y
+
+    eff_cols = list(group_cols)
+    if 'nuc_i' in df.columns and 'nuc_i' not in eff_cols:
+        eff_cols.append('nuc_i')
+
+    if len(eff_cols) == 1:
+        gid, _ = pd.factorize(df[eff_cols[0]].to_numpy(), sort=False)
+        gid = gid.astype(np.int64)
+    else:
+        gid = df.groupby(eff_cols, sort=False).ngroup().to_numpy(dtype=np.int64)
+    n_groups = int(gid.max()) + 1 if n > 0 else 0
+
+    stride = int(max(int(atom_idx.max()), int(partner_atom.max()))) + 1
+    self_key = gid * stride + atom_idx
+    part_key = gid * stride + partner_atom
+
+    order = np.argsort(self_key, kind='mergesort')
+    sorted_keys = self_key[order]
+    pos = np.searchsorted(sorted_keys, part_key)
+    in_bounds = pos < n
+    safe_pos = np.where(in_bounds, pos, 0)
+    found = in_bounds & (sorted_keys[safe_pos] == part_key)
+
+    row_arange = np.arange(n, dtype=np.int64)
+    part_row = np.where(found, order[safe_pos], row_arange)
+    is_pair = (
+        (partner_atom != atom_idx)
+        & found
+        & (part_row != row_arange)
+        & (part_row[part_row] == row_arange)
+    )
+    if not np.any(is_pair):
+        return y
+
+    mu = df['pred_mu'].to_numpy(dtype=np.float64)
+    sig = np.maximum(np.asarray(std_real, dtype=np.float64), 1e-12)
+    inv_var = 1.0 / (sig * sig)
+    y_swap = y[part_row]
+
+    if not apply_cm:
+        cost_dir = ((y - mu) ** 2) * inv_var
+        cost_swp = ((y_swap - mu) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[part_row]
+        pair_swp = cost_swp + cost_swp[part_row]
+        do_swap = is_pair & (pair_swp < pair_dir)
+        return np.where(do_swap, y_swap, y)
+
+    sum_w_g = np.maximum(np.bincount(gid, weights=inv_var, minlength=n_groups), 1e-12)
+    y_cur = y.copy()
+    for _ in range(max(1, int(n_iters))):
+        sum_wd_g = np.bincount(gid, weights=inv_var * (y_cur - mu), minlength=n_groups)
+        cm_atom = (sum_wd_g / sum_w_g)[gid]
+        mu_eff = mu + cm_atom
+        cost_dir = ((y - mu_eff) ** 2) * inv_var
+        cost_swp = ((y_swap - mu_eff) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[part_row]
+        pair_swp = cost_swp + cost_swp[part_row]
+        do_swap = is_pair & (pair_swp < pair_dir)
+        y_next = np.where(do_swap, y_swap, y)
+        if np.array_equal(y_next, y_cur):
+            break
+        y_cur = y_next
+    return y_cur
 
 
 def fit_student_t_ecdf(z_values, n_grid=2000, free_bounds=True, return_bounds=False):
@@ -261,9 +347,12 @@ def process_predictions(res_df, std_reg, apply_cm, spect_set='13C', loss_type='n
         pred_std_real = (res_df['pred_std'].astype(np.float64) + std_reg) * (mu_scale / std_scale)
         std_reg_real = std_reg * (mu_scale / std_scale)
 
+    std_align = np.maximum(pred_std_real.values, float(std_reg_real)) if loss_type == 'beta_nll' else pred_std_real.values
+    y_aligned = align_ch2_df_values(res_df, std_align, apply_cm=apply_cm)
+
     res_df = res_df.copy()
     res_df['w'] = 1.0 / (pred_std_real ** 2)
-    delta = res_df['value'].astype(np.float64) - pred_mu_real
+    delta = y_aligned - pred_mu_real
     res_df['weighted_delta'] = delta * res_df['w']
     c_m_series = res_df.groupby('m_pos')['weighted_delta'].sum() / res_df.groupby('m_pos')['w'].sum()
     res_df['computed_c_m'] = res_df['m_pos'].map(c_m_series)
@@ -271,7 +360,7 @@ def process_predictions(res_df, std_reg, apply_cm, spect_set='13C', loss_type='n
     c_m_to_apply = res_df['computed_c_m'] if apply_cm else 0.0
 
     res_df['calib_mu'] = pred_mu_real + c_m_to_apply
-    res_df['z'] = (res_df['value'].astype(np.float64) - res_df['calib_mu']) / pred_std_real
+    res_df['z'] = (y_aligned - res_df['calib_mu']) / pred_std_real
 
     z_clean = res_df['z'].replace([np.inf, -np.inf], np.nan).dropna().values
     sigma_clean = pred_std_real.dropna().values
@@ -316,19 +405,26 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
             continue
         if loss_type == 'beta_nll':
             std_real = df['pred_std'].astype(np.float64)
+            std_align = np.maximum(std_real.values, float(std_reg))
         else:
             std_real = (df['pred_std'].astype(np.float64) + std_reg) * (mu_scale / std_scale)
-        delta_raw = df['value'].astype(np.float64) - df['pred_mu'].astype(np.float64)
+            std_align = std_real.values
+        pred_mu_s = df['pred_mu'].astype(np.float64)
+        y_raw = align_ch2_df_values(df, std_align, apply_cm=False)
+        y_cal = align_ch2_df_values(df, std_align, apply_cm=True)
+
+        delta_raw = y_raw - pred_mu_s
+        delta_for_cm = y_cal - pred_mu_s
         w = 1.0 / (std_real ** 2)
 
         df_tmp = pd.DataFrame({
             'm_pos': df['m_pos'],
-            'wd': delta_raw * w,
+            'wd': delta_for_cm * w,
             'w': w,
         })
         cm_per_mol = df_tmp.groupby('m_pos')['wd'].sum() / df_tmp.groupby('m_pos')['w'].sum()
         atom_cm = df['m_pos'].map(cm_per_mol)
-        delta_cal = delta_raw - atom_cm
+        delta_cal = delta_for_cm - atom_cm
 
         z_raw = (delta_raw / std_real).replace([np.inf, -np.inf], np.nan).dropna().values
         z_cal = (delta_cal / std_real).replace([np.inf, -np.inf], np.nan).dropna().values
@@ -345,13 +441,14 @@ def compute_and_append_epoch_metrics(res_train_df, res_test_df, epoch_i,
         else:
             # Evaluate pseudo-NLL matching the original log_normal_nolog formulation:
             # element_wise = (y_sc - mu_sc)^2 / (2 * std_sc^2) + std_sc
-            y_sc = df['value'].astype(np.float64) / mu_scale
-            mu_raw_sc = df['pred_mu'].astype(np.float64) / mu_scale
-            mu_cal_sc = (df['pred_mu'].astype(np.float64) + atom_cm) / mu_scale
+            y_raw_sc = y_raw / mu_scale
+            y_cal_sc = y_cal / mu_scale
+            mu_raw_sc = pred_mu_s / mu_scale
+            mu_cal_sc = (pred_mu_s + atom_cm) / mu_scale
             std_sc = (df['pred_std'].astype(np.float64) + std_reg) / std_scale
 
-            nll_raw = float(((y_sc - mu_raw_sc) ** 2 / (2.0 * (std_sc ** 2)) + std_sc).mean())
-            nll_cal = float(((y_sc - mu_cal_sc) ** 2 / (2.0 * (std_sc ** 2)) + std_sc).mean())
+            nll_raw = float(((y_raw_sc - mu_raw_sc) ** 2 / (2.0 * (std_sc ** 2)) + std_sc).mean())
+            nll_cal = float(((y_cal_sc - mu_cal_sc) ** 2 / (2.0 * (std_sc ** 2)) + std_sc).mean())
 
         cm_vals = cm_per_mol.dropna().values
         if str(cm_norm).upper() == 'L1':
@@ -715,8 +812,10 @@ def run_standalone_plot(state_or_csv_path, meta_path="", infile_override="",
         print(_("Reading source dataset: {path}", path=infile))
         dataset_hparams = meta['dataset_hparams']
         is_v2 = (meta.get('net_name') == 'NMRResPredictV2')
+        ch2_perm_inv = bool(meta.get('loss_params', {}).get('ch2_perm_invariant', False))
         ds_train, ds_test = graph_conv_many_nuc_util.make_datasets(
-            {'filename': infile}, dataset_hparams, min_atoms=5, return_idx=is_v2
+            {'filename': infile}, dataset_hparams, min_atoms=5,
+            return_idx=is_v2, return_ch2_pairs=ch2_perm_inv
         )
         dl_train_eval = torch.utils.data.DataLoader(ds_train, batch_size=64, shuffle=False, num_workers=4)
         dl_test_eval = torch.utils.data.DataLoader(ds_test, batch_size=64, shuffle=False, num_workers=4)

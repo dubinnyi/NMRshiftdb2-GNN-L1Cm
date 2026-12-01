@@ -130,6 +130,150 @@ def gamma_nll_pvalue_vec(t_obs, n_h, nu_h, n_c=0.0, nu_c=3.736, rho_h=0.0, rho_c
     return stats.gamma.sf(t_obs, a=shape, scale=scale)
 
 
+def align_ch2_1d(y, mu, sig, ch2_pairs=None, calibrate_cm=True, n_iters=2):
+    """
+    Permutation-invariant target alignment for CH2 proton pairs on 1D single-molecule arrays.
+
+    `ch2_pairs` may be:
+      - None / empty: no alignment performed;
+      - an iterable of (i, j) index pairs into `y` (0 <= i, j < len(y), i != j);
+      - a 1D involution array `partner` of length len(y) with partner[i]=j, partner[j]=i.
+
+    Minimizes sum_i (y_pi(i) - mu_i - C_m)^2 / sig_i^2 (with C_m=0 if calibrate_cm=False).
+    """
+    y = np.asarray(y, dtype=np.float64)
+    n = len(y)
+    if n == 0 or ch2_pairs is None:
+        return y
+    if len(ch2_pairs) == 0:
+        return y
+
+    partner = np.arange(n, dtype=np.int64)
+    first = ch2_pairs[0]
+    if np.ndim(ch2_pairs) == 1 and len(ch2_pairs) == n and not isinstance(first, (tuple, list, np.ndarray)):
+        partner = np.asarray(ch2_pairs, dtype=np.int64)
+    else:
+        for pair in ch2_pairs:
+            i, j = int(pair[0]), int(pair[1])
+            if 0 <= i < n and 0 <= j < n and i != j:
+                partner[i] = j
+                partner[j] = i
+
+    idx = np.arange(n, dtype=np.int64)
+    in_bounds = (partner >= 0) & (partner < n)
+    safe_p = np.where(in_bounds, partner, idx)
+    is_pair = in_bounds & (safe_p != idx) & (safe_p[safe_p] == idx)
+    if not np.any(is_pair):
+        return y
+
+    mu = np.asarray(mu, dtype=np.float64)
+    sig = np.maximum(np.asarray(sig, dtype=np.float64), 1e-12)
+    inv_var = 1.0 / (sig * sig)
+    y_swap = y[safe_p]
+
+    if not calibrate_cm or n < 2:
+        cost_dir = ((y - mu) ** 2) * inv_var
+        cost_swp = ((y_swap - mu) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[safe_p]
+        pair_swp = cost_swp + cost_swp[safe_p]
+        do_swap = is_pair & (pair_swp < pair_dir)
+        return np.where(do_swap, y_swap, y)
+
+    sw = float(np.sum(inv_var))
+    y_cur = y.copy()
+    for _ in range(max(1, int(n_iters))):
+        cm = float(np.sum(inv_var * (y_cur - mu))) / max(sw, 1e-12)
+        mu_eff = mu + cm
+        cost_dir = ((y - mu_eff) ** 2) * inv_var
+        cost_swp = ((y_swap - mu_eff) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[safe_p]
+        pair_swp = cost_swp + cost_swp[safe_p]
+        do_swap = is_pair & (pair_swp < pair_dir)
+        y_next = np.where(do_swap, y_swap, y)
+        if np.array_equal(y_next, y_cur):
+            break
+        y_cur = y_next
+    return y_cur
+
+
+def align_ch2_df_values(df, std_real, apply_cm=False, group_cols=("split", "m_pos"), n_iters=2):
+    """
+    Vectorized CH2 permutation-invariant target alignment on a flat prediction DataFrame
+    (mirrors `plot_z_score.align_ch2_df_values` without requiring PyTorch).
+    """
+    y = df["value"].to_numpy(dtype=np.float64)
+    n = len(y)
+    if n == 0 or "ch2_partner" not in df.columns or "atom_idx" not in df.columns:
+        return y
+
+    atom_idx = df["atom_idx"].to_numpy(dtype=np.int64)
+    partner_atom = df["ch2_partner"].to_numpy(dtype=np.int64)
+    if np.all(partner_atom == atom_idx):
+        return y
+
+    eff_cols = [c for c in group_cols if c in df.columns]
+    if "nuc_i" in df.columns and "nuc_i" not in eff_cols:
+        eff_cols.append("nuc_i")
+    if len(eff_cols) == 1:
+        gid, _ = pd.factorize(df[eff_cols[0]].to_numpy(), sort=False)
+        gid = gid.astype(np.int64)
+    else:
+        gid = df.groupby(eff_cols, sort=False).ngroup().to_numpy(dtype=np.int64)
+    n_groups = int(gid.max()) + 1 if n > 0 else 0
+
+    stride = int(max(int(atom_idx.max()), int(partner_atom.max()))) + 1
+    self_key = gid * stride + atom_idx
+    part_key = gid * stride + partner_atom
+
+    order = np.argsort(self_key, kind="mergesort")
+    sorted_keys = self_key[order]
+    pos = np.searchsorted(sorted_keys, part_key)
+    in_bounds = pos < n
+    safe_pos = np.where(in_bounds, pos, 0)
+    found = in_bounds & (sorted_keys[safe_pos] == part_key)
+
+    row_arange = np.arange(n, dtype=np.int64)
+    part_row = np.where(found, order[safe_pos], row_arange)
+    is_pair = (
+        (partner_atom != atom_idx)
+        & found
+        & (part_row != row_arange)
+        & (part_row[part_row] == row_arange)
+    )
+    if not np.any(is_pair):
+        return y
+
+    mu = df["pred_mu"].to_numpy(dtype=np.float64)
+    sig = np.maximum(np.asarray(std_real, dtype=np.float64), 1e-12)
+    inv_var = 1.0 / (sig * sig)
+    y_swap = y[part_row]
+
+    if not apply_cm:
+        cost_dir = ((y - mu) ** 2) * inv_var
+        cost_swp = ((y_swap - mu) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[part_row]
+        pair_swp = cost_swp + cost_swp[part_row]
+        do_swap = is_pair & (pair_swp < pair_dir)
+        return np.where(do_swap, y_swap, y)
+
+    sum_w_g = np.maximum(np.bincount(gid, weights=inv_var, minlength=n_groups), 1e-12)
+    y_cur = y.copy()
+    for _ in range(max(1, int(n_iters))):
+        sum_wd_g = np.bincount(gid, weights=inv_var * (y_cur - mu), minlength=n_groups)
+        cm_atom = (sum_wd_g / sum_w_g)[gid]
+        mu_eff = mu + cm_atom
+        cost_dir = ((y - mu_eff) ** 2) * inv_var
+        cost_swp = ((y_swap - mu_eff) ** 2) * inv_var
+        pair_dir = cost_dir + cost_dir[part_row]
+        pair_swp = cost_swp + cost_swp[part_row]
+        do_swap = is_pair & (pair_swp < pair_dir)
+        y_next = np.where(do_swap, y_swap, y)
+        if np.array_equal(y_next, y_cur):
+            break
+        y_cur = y_next
+    return y_cur
+
+
 def test_single_molecule(
     y_1h=None, mu_1h=None, sigma_1h=None,
     y_13c=None, mu_13c=None, sigma_13c=None,
@@ -137,9 +281,16 @@ def test_single_molecule(
     calibrate_cm=True,
     exact_gil_pelaez=True,
     alpha=0.05,
+    ch2_pairs_1h=None,
 ):
     """
     Test whether observed experimental 1H and/or 13C shifts match predicted (mu, sigma).
+
+    Parameters
+    ----------
+    ch2_pairs_1h : optional list of (i, j) pairs or 1D partner involution array
+        When provided, chooses the minimum-loss permutation for every 1H CH2 pair
+        jointly with C_m before evaluating Student-t NLL / Fisher p-values.
 
     Returns a dict with:
       - T_nll, n_eff_1h, n_eff_13c, C_m_1h, C_m_13c
@@ -152,12 +303,14 @@ def test_single_molecule(
     if null_params is None:
         null_params = DEFAULT_NULL_PARAMS
 
-    def _nuc_stats(y, mu, sig, nuc):
+    def _nuc_stats(y, mu, sig, nuc, ch2_pairs=None):
         if y is None or len(y) == 0:
             return 0.0, 0.0, 0.0, np.nan
         y = np.asarray(y, dtype=np.float64)
         mu = np.asarray(mu, dtype=np.float64)
         sig = np.asarray(sig, dtype=np.float64)
+        if ch2_pairs is not None:
+            y = align_ch2_1d(y, mu, sig, ch2_pairs=ch2_pairs, calibrate_cm=calibrate_cm)
         n = len(y)
         delta = y - mu
         p = null_params[nuc]
@@ -183,7 +336,7 @@ def test_single_molecule(
         f_stat = dof_scale * float(-2.0 * np.sum(np.log(np.maximum(p_atoms, 1e-300))))
         return t_nll, f_stat, n_eff, float(cm)
 
-    t_h, f_h, nh_eff, cm_h = _nuc_stats(y_1h, mu_1h, sigma_1h, "1H")
+    t_h, f_h, nh_eff, cm_h = _nuc_stats(y_1h, mu_1h, sigma_1h, "1H", ch2_pairs=ch2_pairs_1h)
     t_c, f_c, nc_eff, cm_c = _nuc_stats(y_13c, mu_13c, sigma_13c, "13C")
     t_tot = t_h + t_c
     f_tot = f_h + f_c
@@ -246,7 +399,11 @@ def load_nucleus_predictions(nuc, prefix, idx_df):
     full = full.merge(sub_idx, on=["split", "m_pos"], how="left")
 
     sig = full["pred_std"].astype(np.float64).values
-    delta = full["value"].astype(np.float64).values - full["pred_mu"].astype(np.float64).values
+    mu = full["pred_mu"].astype(np.float64).values
+    y_raw = align_ch2_df_values(full, sig, apply_cm=False, group_cols=("split", "m_pos"))
+    y_cal = align_ch2_df_values(full, sig, apply_cm=True, group_cols=("split", "m_pos"))
+    delta_raw = y_raw - mu
+    delta = y_cal - mu
     w = 1.0 / (sig ** 2)
     full["delta"] = delta
     full["w"] = w
@@ -257,7 +414,7 @@ def load_nucleus_predictions(nuc, prefix, idx_df):
     h = w / sw
     full["cm"] = cm
     full["h"] = h
-    full["z_raw"] = delta / sig
+    full["z_raw"] = delta_raw / sig
     full["z_cal"] = (delta - cm) / sig
     full["z_stud"] = (delta - cm) / (sig * np.sqrt(np.maximum(1.0 - h, 1e-6)))
     return full
